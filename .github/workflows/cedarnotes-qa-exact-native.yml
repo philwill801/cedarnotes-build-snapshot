@@ -1,4 +1,4 @@
-name: CedarNotes exact QA artifact Apple-silicon rehearsal
+name: CedarNotes exact QA artifact Apple-silicon diagnostic
 on:
   workflow_dispatch:
 permissions:
@@ -18,7 +18,7 @@ jobs:
           merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cedarnotes-pinned-qa
-      - name: Verify exact zip, then run the old and new app on Apple silicon using synthetic data
+      - name: Verify exact inner ZIP and signed arm64 bundle
         shell: bash
         run: |
           set -euo pipefail
@@ -27,8 +27,8 @@ jobs:
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(uname -m)" = arm64
           sw_vers -productVersion
-          work=$(mktemp -d "$RUNNER_TEMP/cedarnotes-native.XXXXXXXX")
-          trap 'rm -rf -- "$work"' EXIT
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          mkdir -m 700 "$work"
           zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip"
           test -f "$zip" && test ! -L "$zip"
           test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
@@ -45,6 +45,22 @@ jobs:
             codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           }
           verify "$work/extracted/CedarNotes.app" 1.1.4
+          echo "PASS: exact, strictly signed arm64 candidate checks on this runner."
+      - name: Seed disposable library through exact old app
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
           legacy="$work/legacy-v1.1.3.zip"
           curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$legacy"
           printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$legacy" | shasum -a 256 -c -
@@ -57,7 +73,7 @@ jobs:
           printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$base" | shasum -a 256 -c -
           fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
           tar -xzf "$base" -C "$work" "$fixture_dir"
-          if ! "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=90).returncode)' "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
             echo 'FAIL: v1.1.3 fixture seeding or self-test. Raw fixture logs were not published.'
             exit 1
           fi
@@ -66,16 +82,147 @@ jobs:
           printf '%s' 'synthetic recording marker' > "$CEDARNOTES_DB_DIR/audio/migration-fixture.wav"
           defaults write com.cedarnotes.app askBeforeRecording -bool false
           defaults write com.cedarnotes.app autoDetect -bool false
+          echo "PASS: exact v1.1.3 native self-test seeded the synthetic fixture and preferences."
+      - name: Place and verify exact candidate at same path
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
           mv "$installed" "$work/rollback-v1.1.3.app"
-          ditto -x -k "$zip" "$work/installed"
+          ditto "$work/extracted/CedarNotes.app" "$installed"
           verify "$installed" 1.1.4
           cmp "$work/extracted/CedarNotes.app/$binary" "$installed/$binary"
-          if ! "$installed/$binary" --migration-data-check >"$work/migration.log" 2>&1; then
-            echo 'FAIL: same-path synthetic migration. No recording or app data was published.'
-            exit 1
+          echo "PASS: exact signed candidate placed at the original fixture path; executable bytes match."
+      - name: Run isolated candidate with bounded PID/launch/data diagnosis
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          export CEDARNOTES_DB_DIR="$work/seed/db"
+          python3 - --seconds 45 --log "$work/candidate.log" --sample /usr/bin/sample --stack "$work/candidate.sample" -- "$installed/$binary" --migration-data-check <<'PYFIX'
+          #!/usr/bin/env python3
+          """Proposed hosted-runner diagnostic. No upload, raw console, database or stack output."""
+          import argparse
+          from pathlib import Path
+          import os
+          import signal
+          import subprocess
+
+          # Map only known, non-sensitive messages. Never echo arbitrary runner logs.
+          MILESTONES = (
+              ('app init', 'app-init'),
+              ('Database init: open', 'database-open-start'),
+              ('database key: load', 'keychain-read-start'),
+              ('database key: loaded existing', 'existing-key-found'),
+              ('database key: created and stored', 'new-key-created'),
+              ('refusing to open the database unencrypted', 'key-unavailable'),
+              ('Database init: open ok', 'database-open-finished'),
+              ('existing encrypted library and transcripts are readable', 'library-readback'),
+              ('recording file remains byte-for-byte intact', 'recording-marker-readback'),
+              ('recording preferences retained', 'preferences-readback'),
+          )
+          STACK = {'keychain-security': ('SecItemCopyMatching', 'SecItemUpdate', 'SecItemAdd'),
+                   'sqlite-cipher': ('sqlite3_step', 'sqlite3_exec', 'sqlcipher'),
+                   'appkit': ('NSApplication', 'NSEvent', 'NSAlert'),
+                   'swift-initialization': ('swift_once', 'onceToken')}
+
+          def summary(log, stack=None):
+              txt = log.read_text(errors='replace')
+              lines = txt.splitlines()
+              for token, label in MILESTONES:
+                  for line in lines:
+                      if token in line and (label!='keychain-read-start' or 'database key: loaded' not in line):
+                          print(f'DIAG: {label} observed', flush=True)
+                          break
+              if stack and stack.exists():
+                  s = stack.read_text(errors='replace')
+                  for label, tokens in STACK.items():
+                      if any(t in s for t in tokens): print(f'DIAG: sample contains {label} frames', flush=True)
+
+          def run(a):
+              with a.log.open('xb') as log:
+                  p = subprocess.Popen(a.command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                  print('DIAG: candidate PID created', flush=True)
+                  try:
+                      status = p.wait(timeout=a.seconds)
+                  except subprocess.TimeoutExpired:
+                      print('FAIL: candidate PID was still alive at its own deadline', flush=True)
+                      if a.sample and a.sample.exists():
+                          try:
+                              subprocess.run([str(a.sample), str(p.pid), '2', '10', '-file', str(a.stack)],
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, timeout=6, check=False)
+                          except (subprocess.TimeoutExpired, OSError):
+                              print('DIAG: bounded native sample unavailable', flush=True)
+                      try:
+                          os.killpg(p.pid, signal.SIGTERM)
+                          p.wait(timeout=3)
+                      except ProcessLookupError:
+                          pass
+                      except subprocess.TimeoutExpired:
+                          try: os.killpg(p.pid, signal.SIGKILL)
+                          except ProcessLookupError: pass
+                          p.wait(timeout=3)
+                      summary(a.log, a.stack)
+                      return 124
+              print(f'DIAG: candidate PID exited with status {status}', flush=True)
+              summary(a.log)
+              return status if 0 <= status < 124 else 125
+
+          if __name__ == '__main__':
+              parser=argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('--seconds',type=float,default=45)
+              parser.add_argument('--log',type=Path,required=True)
+              parser.add_argument('--sample',type=Path)
+              parser.add_argument('--stack',type=Path)
+              parser.add_argument('command',nargs='+')
+              args=parser.parse_args()
+              if args.sample and not args.stack:
+                  parser.error('--stack required when sampling')
+              raise SystemExit(run(args))
+          PYFIX
+          printf '%s\n' 'PASS: candidate exit 0 after synthetic library/transcript, audio-marker and preferences readback.'
+      - name: Back out old signed bundle even if candidate did not exit
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          if [ ! -d "$work/rollback-v1.1.3.app" ]; then
+            echo 'SKIP backout: previous bundle was not moved.'
+            exit 0
           fi
-          mv "$installed" "$work/migrated-v1.1.4.app"
+          if [ -e "$installed" ]; then mv "$installed" "$work/moved-candidate.app"; fi
           mv "$work/rollback-v1.1.3.app" "$installed"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
           verify "$installed" 1.1.3
-          printf '%s\n' 'PASS: same-path rehearsal kept the synthetic library, recording marker, and preferences; the older signed bundle was restored.'
-          printf '%s\n' 'Only a clean hosted-macOS fixture rehearsal. No real existing privacy grants, mic/system-audio capture or Calendar parity established.'
+          printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$installed/$binary" | shasum -a 256 -c -
+          echo 'PASS: exact old signed bundle restored at its original fixture path; rollback launch/library not tested.'
+      - name: Delete private synthetic logs and fixture on runner
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/cedarnotes-exact-diag"
