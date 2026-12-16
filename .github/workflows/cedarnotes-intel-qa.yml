@@ -1,4 +1,4 @@
-name: CedarNotes Intel build and Apple-silicon package rehearsal
+name: CedarNotes Intel build and Apple-silicon QA download
 on:
   workflow_dispatch:
 permissions:
@@ -16,7 +16,8 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           persist-credentials: false
-      - name: Build both slices on Intel, run fixture checks, and verify the arm64 ZIP
+      - id: package
+        name: Build both slices on Intel, run fixture checks, and verify the arm64 ZIP
         shell: bash
         env:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -62,12 +63,55 @@ jobs:
             codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           }
           verify "$app" 1.1.4
-          zip="$work/cedarnotes-v1.1.4-qa.zip"
+          zip="$work/cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip"
           ditto -c -k --keepParent "$app" "$zip"
           mkdir "$work/round-trip"
           ditto -x -k "$zip" "$work/round-trip"
           verify "$work/round-trip/CedarNotes.app" 1.1.4
           diff -qr "$app" "$work/round-trip/CedarNotes.app"
-          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-qa.zip)
+          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip)
           printf '%s\n' 'PASS: Intel cross-build produced a strictly verified arm64-only bundle; ZIP round-trip passed.'
-          printf '%s\n' 'No upload, no native arm64 launch, real recording grant, Calendar parity, or v1.1.3 upgrade claim.'
+          printf '%s\n' 'QA-only: no native arm64 launch, real recording grant, Calendar support or v1.1.3 upgrade claim.'
+          test ! -e config
+          grep -Fx '    static let clientID = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
+          grep -Fx '    static let clientSecret = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
+          python3 - "$work/round-trip/CedarNotes.app" <<'PY3'
+          import pathlib, re, sys
+          root=pathlib.Path(sys.argv[1])
+          required={"Contents/Info.plist","Contents/MacOS/CedarNotes","Contents/_CodeSignature/CodeResources","Contents/Resources/diarize.py","Contents/Resources/setup-diarization.sh"}
+          files={p.relative_to(root).as_posix():p for p in root.rglob("*") if p.is_file()}
+          assert required <= files.keys() <= required|{"Contents/Resources/AppIcon.icns"}
+          assert all(not p.is_symlink() for p in root.rglob("*"))
+          secrets=re.compile(rb"[A-Za-z0-9-]{25,}\.apps\.googleusercontent\.com|GOCSPX-[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+          assert not any(secrets.search(p.read_bytes()) for p in files.values()), "secret-pattern gate rejected the bundle"
+          print("PASS: only expected bundle files, with no configured Calendar client or matching secret patterns.")
+          PY3
+          out="$RUNNER_TEMP/cedarnotes-qa-output"
+          mkdir -m 700 "$out"
+          cp "$zip" "$out/cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip"
+          hash=$(shasum -a 256 "$zip" | awk '{print $1}')
+          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+      - name: Retain the approved QA-only ZIP
+        id: retain
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cedarnotes-v1.1.4-apple-silicon-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Retrieve retained bytes from GitHub
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cedarnotes-v1.1.4-apple-silicon-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-retrieved
+      - name: Verify GitHub returned the exact installer ZIP
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.package.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cedarnotes-qa-retrieved"
+          test "$(find . -type f | wc -l | tr -d ' ')" = 1
+          printf '%s  %s\n' "$EXPECTED_SHA" cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip | shasum -a 256 -c -
+          printf 'PASS: exact GitHub artifact retrieval. Inner ZIP SHA-256: %s\n' "$EXPECTED_SHA"
