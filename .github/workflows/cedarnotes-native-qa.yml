@@ -1,0 +1,91 @@
+name: CedarNotes native build and migration rehearsal
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cedar-native-rehearsal
+  cancel-in-progress: false
+jobs:
+  native:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Get the pinned source-only snapshot
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Build arm64, verify the ZIP and rehearse manual replacement on synthetic data
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          snapshot="$GITHUB_WORKSPACE/cedarnotes-reviewed-source.tar.gz"
+          printf '%s  %s\n' 67edf6fe50aeeca652f5611cf425f06fbbe8d0f354aa6b61ad18b7f9b456d6e5 "$snapshot" | shasum -a 256 -c -
+          work=$(mktemp -d "$RUNNER_TEMP/cedarnotes.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          tar -xzf "$snapshot" -C "$work"
+          cd "$work/cedarnotes"
+          test "$(find . -type f | wc -l | tr -d ' ')" = 143
+          test ! -e config
+          if ! CI=false bash build.sh >"$work/build.log" 2>&1; then
+            echo 'FAIL: native build, details were not copied to public logs.'
+            exit 1
+          fi
+          app="$PWD/CedarNotes.app"
+          binary=Contents/MacOS/CedarNotes
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$app" 1.1.4
+          zip="$work/cedarnotes-v1.1.4-qa.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          mkdir "$work/round-trip"
+          ditto -x -k "$zip" "$work/round-trip"
+          verify "$work/round-trip/CedarNotes.app" 1.1.4
+          diff -qr "$app" "$work/round-trip/CedarNotes.app"
+          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-qa.zip)
+          printf '%s\n' 'PASS: native arm64 build, signed bundle, and ZIP round-trip.'
+          legacy="$work/legacy-v1.1.3.zip"
+          curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$legacy"
+          printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$legacy" | shasum -a 256 -c -
+          mkdir "$work/installed"
+          ditto -x -k "$legacy" "$work/installed"
+          installed="$work/installed/CedarNotes.app"
+          verify "$installed" 1.1.3
+          base="$work/public-fixture-base.tar.gz"
+          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$base"
+          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$base" | shasum -a 256 -c -
+          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
+          tar -xzf "$base" -C "$work" "$fixture_dir"
+          if ! "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
+            echo 'FAIL: v1.1.3 fixture seeding or self-test. Raw fixture logs were not published.'
+            exit 1
+          fi
+          export CEDARNOTES_DB_DIR="$work/seed/db"
+          mkdir -p "$CEDARNOTES_DB_DIR/audio"
+          printf '%s' 'synthetic recording marker' > "$CEDARNOTES_DB_DIR/audio/migration-fixture.wav"
+          defaults write com.cedarnotes.app askBeforeRecording -bool false
+          defaults write com.cedarnotes.app autoDetect -bool false
+          mv "$installed" "$work/rollback-v1.1.3.app"
+          ditto -x -k "$zip" "$work/installed"
+          verify "$installed" 1.1.4
+          cmp "$app/$binary" "$installed/$binary"
+          if ! "$installed/$binary" --migration-data-check >"$work/migration.log" 2>&1; then
+            echo 'FAIL: same-path synthetic migration. No recording or app data was published.'
+            exit 1
+          fi
+          mv "$installed" "$work/migrated-v1.1.4.app"
+          mv "$work/rollback-v1.1.3.app" "$installed"
+          verify "$installed" 1.1.3
+          printf '%s\n' 'PASS: same-path rehearsal kept the synthetic library, recording marker, and preferences; the older signed bundle was restored.'
+          printf '%s\n' 'No artifact uploaded; no Finder, Gatekeeper, real recording, existing macOS permission retention or Google Calendar parity claim.'
