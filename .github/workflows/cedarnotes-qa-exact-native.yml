@@ -15,6 +15,7 @@ jobs:
         with:
           run-id: '49921246457'
           artifact-ids: '17057505360'
+          merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cedarnotes-pinned-qa
       - name: Verify exact zip, then run the old and new app on Apple silicon using synthetic data
@@ -29,7 +30,10 @@ jobs:
           work=$(mktemp -d "$RUNNER_TEMP/cedarnotes-native.XXXXXXXX")
           trap 'rm -rf -- "$work"' EXIT
           zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip"
+          test -f "$zip" && test ! -L "$zip"
+          test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
           printf '%s  %s\n' a93ac2f8ec5fe785ef96c381589b089d561d5abf472309682801fd7862f83ee8 "$zip" | shasum -a 256 -c -
+          printf '%s\n' 'PASS: one pinned downloaded ZIP matches its expected inner SHA-256 before app execution.'
           binary=Contents/MacOS/CedarNotes
           mkdir "$work/extracted"
           ditto -x -k "$zip" "$work/extracted"
