@@ -41,7 +41,8 @@ jobs:
           fi
           app="$PWD/CedarNotes.app"
           binary=Contents/MacOS/CedarNotes
-          lipo -verify_arch x86_64 arm64 "$app/$binary"
+          archs="$(lipo -archs "$app/$binary")"
+          [[ " $archs " == *" x86_64 "* && " $archs " == *" arm64 "* ]]
           codesign --verify --deep --strict "$app"
           export CEDARNOTES_DB_DIR="$work/intel-fixture-db"
           mkdir -p "$CEDARNOTES_DB_DIR"
