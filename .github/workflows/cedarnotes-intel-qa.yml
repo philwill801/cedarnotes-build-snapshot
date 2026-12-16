@@ -1,0 +1,72 @@
+name: CedarNotes Intel build and Apple-silicon package rehearsal
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cedar-native-rehearsal
+  cancel-in-progress: false
+jobs:
+  native:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Get the pinned source-only snapshot
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Build both slices on Intel, run fixture checks, and verify the arm64 ZIP
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          snapshot="$GITHUB_WORKSPACE/cedarnotes-reviewed-source.tar.gz"
+          printf '%s  %s\n' 67edf6fe50aeeca652f5611cf425f06fbbe8d0f354aa6b61ad18b7f9b456d6e5 "$snapshot" | shasum -a 256 -c -
+          work=$(mktemp -d "$RUNNER_TEMP/cedarnotes.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          tar -xzf "$snapshot" -C "$work"
+          cd "$work/cedarnotes"
+          test "$(find . -type f | wc -l | tr -d ' ')" = 143
+          test ! -e config
+          if ! CI=true bash build.sh >"$work/build.log" 2>&1; then
+            echo 'FAIL: native build, details were not copied to public logs.'
+            exit 1
+          fi
+          app="$PWD/CedarNotes.app"
+          binary=Contents/MacOS/CedarNotes
+          lipo -verify_arch x86_64 arm64 "$app/$binary"
+          codesign --verify --deep --strict "$app"
+          export CEDARNOTES_DB_DIR="$work/intel-fixture-db"
+          mkdir -p "$CEDARNOTES_DB_DIR"
+          if ! "$app/$binary" --updater-test >"$work/intel-updater-test.log" 2>&1; then
+            echo 'FAIL: Intel updater fixture checks. Raw fixture logs were not published.'
+            exit 1
+          fi
+          echo 'PASS: both slices compiled; updater fixture checks passed on Intel only.'
+          lipo -thin arm64 "$app/$binary" -output "$app/$binary.arm64"
+          mv "$app/$binary.arm64" "$app/$binary"
+          codesign --force --deep --sign - -r='designated => identifier "com.cedarnotes.app"' "$app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$app" 1.1.4
+          zip="$work/cedarnotes-v1.1.4-qa.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          mkdir "$work/round-trip"
+          ditto -x -k "$zip" "$work/round-trip"
+          verify "$work/round-trip/CedarNotes.app" 1.1.4
+          diff -qr "$app" "$work/round-trip/CedarNotes.app"
+          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-qa.zip)
+          printf '%s\n' 'PASS: Intel cross-build produced a strictly verified arm64-only bundle; ZIP round-trip passed.'
+          printf '%s\n' 'No upload, no native arm64 launch, real recording grant, Calendar parity, or v1.1.3 upgrade claim.'
