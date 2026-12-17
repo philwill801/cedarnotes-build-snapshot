@@ -7,7 +7,7 @@ permissions:
 jobs:
   arm:
     if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 12
     steps:
       - name: Download the exact previously retained QA ZIP
