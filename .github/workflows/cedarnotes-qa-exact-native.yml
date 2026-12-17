@@ -1,11 +1,11 @@
-name: CedarNotes exact QA artifact Apple-silicon diagnostic
+name: CedarNotes Keychain exact retained ARM QA
 on:
   workflow_dispatch:
 permissions:
   actions: read
   contents: read
 jobs:
-  native:
+  arm:
     if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
     runs-on: xcode-27
     timeout-minutes: 12
@@ -13,26 +13,30 @@ jobs:
       - name: Download the exact previously retained QA ZIP
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          run-id: '49921246457'
-          artifact-ids: '17057505360'
+          run-id: '50108068127'
+          artifact-ids: '17141926259'
           merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cedarnotes-pinned-qa
       - name: Verify exact inner ZIP and signed arm64 bundle
         shell: bash
+        env:
+          PINNED_INNER_SHA: 348068940b235087cbdf5c38a3c249d26c1d756d7a1fc7f9da6ec887910e9ac0
+          PINNED_ARTIFACT_ID: '17141926259'
         run: |
           set -euo pipefail
           umask 077
+          [[ "$PINNED_INNER_SHA" =~ ^[0-9a-f]{64}$ && "$PINNED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
           test "${GITHUB_ACTIONS:-}" = true
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(uname -m)" = arm64
           sw_vers -productVersion
           work="$RUNNER_TEMP/cedarnotes-exact-diag"
           mkdir -m 700 "$work"
-          zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-QA-ONLY.zip"
+          zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
           test -f "$zip" && test ! -L "$zip"
           test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
-          printf '%s  %s\n' a93ac2f8ec5fe785ef96c381589b089d561d5abf472309682801fd7862f83ee8 "$zip" | shasum -a 256 -c -
+          printf '%s  %s\n' "$PINNED_INNER_SHA" "$zip" | shasum -a 256 -c -
           printf '%s\n' 'PASS: one pinned downloaded ZIP matches its expected inner SHA-256 before app execution.'
           binary=Contents/MacOS/CedarNotes
           mkdir "$work/extracted"
@@ -112,7 +116,8 @@ jobs:
           binary=Contents/MacOS/CedarNotes
           installed="$work/installed/CedarNotes.app"
           export CEDARNOTES_DB_DIR="$work/seed/db"
-          python3 - --seconds 45 --log "$work/candidate.log" --sample /usr/bin/sample --stack "$work/candidate.sample" -- "$installed/$binary" --migration-data-check <<'PYFIX'
+          rc=0
+          python3 - --seconds 45 --log "$work/candidate.log" --sample /usr/bin/sample --stack "$work/candidate.sample" -- "$installed/$binary" --migration-data-check <<'PY_WATCH' || rc=$?
           #!/usr/bin/env python3
           """Proposed hosted-runner diagnostic. No upload, raw console, database or stack output."""
           import argparse
@@ -120,6 +125,7 @@ jobs:
           import os
           import signal
           import subprocess
+          import sys
 
           # Map only known, non-sensitive messages. Never echo arbitrary runner logs.
           MILESTONES = (
@@ -130,9 +136,9 @@ jobs:
               ('database key: created and stored', 'new-key-created'),
               ('refusing to open the database unencrypted', 'key-unavailable'),
               ('Database init: open ok', 'database-open-finished'),
-              ('existing encrypted library and transcripts are readable', 'library-readback'),
-              ('recording file remains byte-for-byte intact', 'recording-marker-readback'),
-              ('recording preferences retained', 'preferences-readback'),
+              ('PASS: existing encrypted library and transcripts are readable', 'library-readback'),
+              ('PASS: recording file remains byte-for-byte intact', 'recording-marker-readback'),
+              ('PASS: recording preferences retained', 'preferences-readback'),
           )
           STACK = {'keychain-security': ('SecItemCopyMatching', 'SecItemUpdate', 'SecItemAdd'),
                    'sqlite-cipher': ('sqlite3_step', 'sqlite3_exec', 'sqlcipher'),
@@ -154,7 +160,11 @@ jobs:
 
           def run(a):
               with a.log.open('xb') as log:
-                  p = subprocess.Popen(a.command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                  # Keep the inherited session; use a distinct group only for cleanup.
+                  # Compatibility branch is for this single-threaded CLI on Python 3.10.
+                  group = ({'process_group': 0} if sys.version_info >= (3, 11)
+                           else {'preexec_fn': os.setpgrp})
+                  p = subprocess.Popen(a.command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **group)
                   print('DIAG: candidate PID created', flush=True)
                   try:
                       status = p.wait(timeout=a.seconds)
@@ -193,8 +203,64 @@ jobs:
               if args.sample and not args.stack:
                   parser.error('--stack required when sampling')
               raise SystemExit(run(args))
-          PYFIX
-          printf '%s\n' 'PASS: candidate exit 0 after synthetic library/transcript, audio-marker and preferences readback.'
+          PY_WATCH
+          python3 - --log "$work/candidate.log" --status "$rc" <<'PY_ACCEPT'
+          #!/usr/bin/env python3
+          """Classify the patched CedarNotes readback using fixed, non-sensitive markers.
+
+          Reads only a private runner log. Does not run, sign, update or touch an app.
+          Pass the watcher's real process status. Exit 0 means only migration readback
+          passed, not LaunchServices, rollback, capture permissions or release readiness.
+          """
+          import argparse
+          import re
+          from pathlib import Path
+
+          EXPECTED = (
+              'PASS: existing encrypted library and transcripts are readable',
+              'PASS: recording file remains byte-for-byte intact',
+              'PASS: recording preferences retained',
+          )
+          LOOKUP = re.compile(r'CedarNotes: library key: lookup returned status (-?\d+)\s*$')
+          ERROR_NAMES = {0: 'success', -128: 'cancelled', -25291: 'keychain-unavailable',
+                         -25293: 'auth-failed', -25300: 'item-not-found',
+                         -25308: 'interaction-not-allowed', -34018: 'entitlement-error'}
+
+
+          def acceptance(lines, status):
+              lines = tuple(line.strip() for line in lines)
+              began = any(line.endswith('CedarNotes: library key: lookup entered') for line in lines)
+              results = [int(m[1]) for line in lines if (m := LOOKUP.search(line))]
+              add_attempt = any(line.endswith('CedarNotes: library key: add entered') for line in lines)
+              db_opened = any(line.endswith('CedarNotes: Database init: open ok') for line in lines)
+              fixture = tuple(item in lines for item in EXPECTED)
+              if not began:
+                  label = 'lookup-not-entered'
+              elif not results:
+                  label = 'lookup-entered-no-return'
+              else:
+                  label = 'lookup-returned-' + ERROR_NAMES.get(results[-1], 'other-error')
+              if add_attempt:
+                  label += '; unexpected-key-add-attempt'
+              if status != 0 or not began or results != [0] or add_attempt or not db_opened or not all(fixture):
+                  return False, label
+              return True, label
+
+
+          def main():
+              p = argparse.ArgumentParser(description=__doc__)
+              p.add_argument('--log', required=True, type=Path)
+              p.add_argument('--status', required=True, type=int)
+              a = p.parse_args()
+              with a.log.open(encoding='utf-8', errors='replace') as stream:
+                  ok, label = acceptance(stream, a.status)
+              print(('PASS' if ok else 'FAIL') + ': headless existing-key migration gate (' + label + ').')
+              return 0 if ok else 1
+
+
+          if __name__ == '__main__':
+              raise SystemExit(main())
+          PY_ACCEPT
       - name: Back out old signed bundle even if candidate did not exit
         if: ${{ always() }}
         shell: bash
