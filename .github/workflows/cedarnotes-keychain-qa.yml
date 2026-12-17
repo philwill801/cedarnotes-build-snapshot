@@ -1,0 +1,697 @@
+name: CedarNotes Keychain fix Intel build and exact Apple-silicon QA
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cedar-native-rehearsal
+  cancel-in-progress: false
+jobs:
+  intel:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      artifact_id: ${{ steps.retain.outputs.artifact-id }}
+    steps:
+      - name: Get the pinned source-only snapshot
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - id: package
+        name: Build both slices on Intel, run fixture checks, and verify the arm64 ZIP
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          snapshot="$GITHUB_WORKSPACE/cedarnotes-reviewed-source.tar.gz"
+          printf '%s  %s\n' 67edf6fe50aeeca652f5611cf425f06fbbe8d0f354aa6b61ad18b7f9b456d6e5 "$snapshot" | shasum -a 256 -c -
+          work=$(mktemp -d "$RUNNER_TEMP/cedarnotes.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          tar -xzf "$snapshot" -C "$work"
+          cd "$work/cedarnotes"
+          test "$(find . -type f | wc -l | tr -d ' ')" = 143
+          patch="$work/cedarnotes-db-key-safety-review.patch"
+          cat > "$patch" <<'CEDAR_KEY_POLICY_PATCH'
+          diff --git a/Sources/CedarNotes/CedarNotesApp.swift b/Sources/CedarNotes/CedarNotesApp.swift
+          index 2fbc8a0..66ef625 100644
+          --- a/Sources/CedarNotes/CedarNotesApp.swift
+          +++ b/Sources/CedarNotes/CedarNotesApp.swift
+          @@ -8,6 +8,7 @@ struct CedarNotesApp: App {
+           
+               @MainActor init() {
+                   LaunchLog.log("app init")
+          +        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
+                   BackupFilePanels.offerFreshRestore()
+                   // Headless CI verification: these flags run checks and exit before any
+                   // UI or app state comes up.
+          @@ -23,7 +24,6 @@ struct CedarNotesApp: App {
+                   if SelfTest.speakerTagTestInvoked { SelfTest.runSpeakerTagTest() }
+                   if SelfTest.dbkeyTestInvoked { SelfTest.runDBKeyTest() }
+                   if SelfTest.updaterTestInvoked { SelfTest.runUpdaterTest() }
+          -        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
+                   if let i = CommandLine.arguments.firstIndex(of: "--updater-install-test"), CommandLine.arguments.count > i + 2 {
+                       SelfTest.runUpdaterInstallTest(zip: CommandLine.arguments[i + 1], target: CommandLine.arguments[i + 2])
+                   }
+          diff --git a/Sources/CedarNotes/SelfTest.swift b/Sources/CedarNotes/SelfTest.swift
+          index 99698af..354bae9 100644
+          --- a/Sources/CedarNotes/SelfTest.swift
+          +++ b/Sources/CedarNotes/SelfTest.swift
+          @@ -4,6 +4,7 @@ import AVFoundation
+           import ScreenCaptureKit
+           import CSQLCipher
+           import CryptoKit
+          +import Security
+           
+           /// Headless runtime verification modes, used by CI:
+           ///   CedarNotes --selftest <fixturesDir> <workDir>   import -> SQLite -> export + permission probes
+          @@ -404,6 +405,48 @@ enum SelfTest {
+                       sqlite3_exec(h, "SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK
+                   }
+           
+          +        // Pure policy checks: errors never create or replace a real item.
+          +        do {
+          +            typealias Policy = LibraryKeyResolution
+          +            var creates = 0
+          +            let onGenerate = { creates += 1; return keyB }
+          +            let onInsert: ([UInt8]) -> Policy.Insert = { _ in creates += 10; return .added }
+          +            check("key policy: valid existing key is reused",
+          +                  Policy.resolve(lookup: { .valid(keyA) }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == keyA && creates == 0)
+          +            check("key policy: failed and malformed reads never write a key",
+          +                  [.unavailable, .valid([1])].allSatisfy { (probe: Policy.Lookup) in
+          +                      Policy.resolve(lookup: { probe }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == nil
+          +                  } && creates == 0)
+          +            check("key policy: missing key for existing encrypted storage never writes",
+          +                  Policy.resolve(lookup: { .missing }, mayCreate: { false }, generate: onGenerate, insert: onInsert) == nil && creates == 0)
+          +            check("key policy: fresh missing item is added once",
+          +                  Policy.resolve(lookup: { .missing }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == keyB && creates == 11)
+          +            var attempts = 0
+          +            check("key policy: duplicate insert reuses the winner's key",
+          +                  Policy.resolve(lookup: { attempts += 1; return attempts == 1 ? .missing : .valid(keyA) },
+          +                                 mayCreate: { true }, generate: { keyB }, insert: { _ in .duplicate }) == keyA && attempts == 2)
+          +        }
+          +        do {
+          +            let fm = FileManager.default
+          +            let root = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("key-create-policy", isDirectory: true)
+          +            do {
+          +                try fm.createDirectory(at: root, withIntermediateDirectories: false)
+          +                check("key storage: a fresh directory qualifies", Database.canCreateLibraryKey(in: root))
+          +                let file = root.appendingPathComponent("cedarnotes.sqlite")
+          +                let sidecar = root.appendingPathComponent("cedarnotes.sqlite-wal")
+          +                try Data([1, 2, 3]).write(to: file)
+          +                check("key storage: unreadable database does not qualify", !Database.canCreateLibraryKey(in: root))
+          +                try fm.removeItem(at: file)
+          +                if let h = openRaw(file.path, key: nil) {
+          +                    sqlite3_exec(h, "CREATE TABLE meetings(id INTEGER PRIMARY KEY);", nil, nil, nil)
+          +                    sqlite3_close(h)
+          +                    check("key storage: verified legacy plaintext still qualifies", Database.canCreateLibraryKey(in: root))
+          +                    try Data([1]).write(to: sidecar)
+          +                    check("key storage: a pending sidecar denies key creation", !Database.canCreateLibraryKey(in: root))
+          +                } else { check("key storage: create plaintext fixture", false) }
+          +            } catch { check("key storage: fixture created", false) }
+          +        }
+          +
+                   // 1. Write through the keyed codec.
+                   let encPath = dir + "/enc.sqlite"
+                   if let h = openRaw(encPath, key: keyA) {
+          @@ -1309,10 +1352,17 @@ extension SelfTest {
+                       print("FAIL: migration check requires an isolated fixture library")
+                       exit(1)
+                   }
+          +        // This process only runs a disposable migration probe and exits. File-
+          +        // based Keychain can put up its own unlock/ACL UI in headless sessions.
+          +        // Do not install this process-wide setting on the production UI path.
+          +        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+          +            print("FAIL: could not disable Keychain UI in the isolated probe")
+          +            exit(1)
+          +        }
+                   let meetings = Database.shared.meetings()
+                   let segmentCount = meetings.reduce(0) { $0 + Database.shared.segments(meetingId: $1.id).count }
+                   let expectedAudio = Data("synthetic recording marker".utf8)
+          -        let audio = try? Data(contentsOf: Database.audioDirectory().appendingPathComponent("migration-fixture.wav"))
+          +        let audio = try? Data(contentsOf: Database.storageDirectory().appendingPathComponent("audio/migration-fixture.wav"))
+                   let prefs = UserDefaults(suiteName: "com.cedarnotes.app")
+                   let checks = [
+                       ("existing encrypted library and transcripts are readable", meetings.count == 4 && segmentCount > 0),
+          diff --git a/Sources/CedarNotes/Store/Database.swift b/Sources/CedarNotes/Store/Database.swift
+          index c7f61b8..e21e148 100644
+          --- a/Sources/CedarNotes/Store/Database.swift
+          +++ b/Sources/CedarNotes/Store/Database.swift
+          @@ -69,6 +69,65 @@ final class Database {
+                   LaunchLog.log("Database init: open ok")
+               }
+           
+          +    /// A missing Keychain item is not permission to make an unreadable
+          +    /// encrypted library look new. Inspect backing storage without writes.
+          +    static func canCreateLibraryKey() -> Bool { canCreateLibraryKey(in: storageDirectory()) }
+          +
+          +    static func canCreateLibraryKey(in dir: URL) -> Bool {
+          +        let file = dir.appendingPathComponent("cedarnotes.sqlite")
+          +        do {
+          +            // attributesOfItem does not silently collapse filesystem errors
+          +            // into "missing" and lets us reject nonregular files/symlinks.
+          +            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+          +            guard attrs[.type] as? FileAttributeType == .typeRegular else { return false }
+          +            // Only a legacy, independently readable plaintext DB qualifies.
+          +            // immutable=1 prevents SQLite from creating/altering WAL/SHM.
+          +            // Block out-of-band or pending sidecars rather than ignoring them.
+          +            guard sidecarsAreAbsent(file) else { return false }
+          +            let fd = try FileHandle(forReadingFrom: file)
+          +            defer { try? fd.close() }
+          +            guard try fd.read(upToCount: 16) == Data("SQLite format 3\0".utf8) else { return false }
+          +            var h: OpaquePointer?
+          +            let uri = file.absoluteString + "?mode=ro&immutable=1"
+          +            let result = sqlite3_open_v2(uri, &h, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+          +            defer { if let h { sqlite3_close(h) } }
+          +            guard result == SQLITE_OK, let h else { return false }
+          +            var stmt: OpaquePointer?
+          +            defer { if let stmt { sqlite3_finalize(stmt) } }
+          +            guard sqlite3_prepare_v2(h, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meetings';", -1, &stmt, nil) == SQLITE_OK,
+          +                  let stmt, sqlite3_step(stmt) == SQLITE_ROW else { return false }
+          +            return sqlite3_column_int(stmt, 0) == 1
+          +        } catch {
+          +            guard isMissingStorage(error), sidecarsAreAbsent(file) else { return false }
+          +            // A library interrupted before its DB was restored may still
+          +            // contain encrypted audio or recovery files. Keep their key safe.
+          +            do {
+          +                let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+          +                return entries.isEmpty
+          +            } catch {
+          +                return isMissingStorage(error)
+          +            }
+          +        }
+          +    }
+          +
+          +    private static func isMissingStorage(_ error: Error) -> Bool {
+          +        let e = error as NSError
+          +        return e.domain == NSCocoaErrorDomain &&
+          +            (e.code == NSFileNoSuchFileError || e.code == NSFileReadNoSuchFileError)
+          +    }
+          +
+          +    private static func sidecarsAreAbsent(_ file: URL) -> Bool {
+          +        for suffix in ["-wal", "-shm", "-journal", ".encrypted"] {
+          +            do {
+          +                _ = try FileManager.default.attributesOfItem(atPath: file.path + suffix)
+          +                return false
+          +            } catch {
+          +                if !isMissingStorage(error) { return false }
+          +            }
+          +        }
+          +        return true
+          +    }
+          +
+               /// Open with the encryption key applied. Any later statement verifies it.
+               static func openKeyed(path: String, key: [UInt8], into handle: inout OpaquePointer?) -> Bool {
+                   var h: OpaquePointer?
+          diff --git a/Sources/CedarNotes/Store/DatabaseKey.swift b/Sources/CedarNotes/Store/DatabaseKey.swift
+          index c0749e6..06c9b51 100644
+          --- a/Sources/CedarNotes/Store/DatabaseKey.swift
+          +++ b/Sources/CedarNotes/Store/DatabaseKey.swift
+          @@ -9,25 +9,52 @@ enum DatabaseKey {
+               private static let service = "com.cedarbench.cedarnotes.dbkey"
+               private static let account = "database"
+           
+          -    /// The raw 32-byte key, or nil when the Keychain refuses.
+          +    /// Stay in the existing macOS file-based Keychain namespace. Do not pass
+          +    /// a data-protection selector or access group on the first upgrade.
+          +    private static func itemQuery() -> [String: Any] {
+          +        [kSecClass as String: kSecClassGenericPassword,
+          +         kSecAttrService as String: service,
+          +         kSecAttrAccount as String: account]
+          +    }
+          +
+          +    private static func lookup() -> LibraryKeyResolution.Lookup {
+          +        var query = itemQuery()
+          +        query[kSecReturnData as String] = true
+          +        query[kSecMatchLimit as String] = kSecMatchLimitOne
+          +        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+          +        var result: CFTypeRef?
+          +        LaunchLog.log("library key: lookup entered")
+          +        let status = SecItemCopyMatching(query as CFDictionary, &result)
+          +        LaunchLog.log("library key: lookup returned status \(status)")
+          +        if status == errSecItemNotFound { return .missing }
+          +        guard status == errSecSuccess, let data = result as? Data,
+          +              let value = String(data: data, encoding: .utf8),
+          +              let key = fromHex(value), key.count == 32 else { return .unavailable }
+          +        return .valid(key)
+          +    }
+          +
+          +    private static func addOnly(_ key: [UInt8]) -> LibraryKeyResolution.Insert {
+          +        var item = itemQuery()
+          +        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+          +        item[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+          +        item[kSecValueData as String] = Data(toHex(key).utf8)
+          +        LaunchLog.log("library key: add entered")
+          +        let status = SecItemAdd(item as CFDictionary, nil)
+          +        LaunchLog.log("library key: add returned status \(status)")
+          +        if status == errSecSuccess { return .added }
+          +        if status == errSecDuplicateItem { return .duplicate }
+          +        return .failed
+          +    }
+          +
+          +    /// Return no key if lookup was denied, corrupt, or inconclusive. A new key
+          +    /// is allowed only for a verified fresh or legacy plaintext database.
+               static func loadOrCreate() -> [UInt8]? {
+          -        LaunchLog.log("database key: load")
+          -        if let hex = KeychainStore.load(account: account, service: service),
+          -           let key = fromHex(hex), key.count == 32 {
+          -            LaunchLog.log("database key: loaded existing")
+          -            return key
+          -        }
+          -        var key = [UInt8](repeating: 0, count: 32)
+          -        guard SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess else {
+          -            LaunchLog.log("database key: could not generate")
+          -            return nil
+          -        }
+          -        guard KeychainStore.save(toHex(key), account: account, service: service, thisDeviceOnly: true) else {
+          -            LaunchLog.log("database key: could not store in the Keychain")
+          -            return nil
+          -        }
+          -        LaunchLog.log("database key: created and stored")
+          -        return key
+          +        LibraryKeyResolution.resolve(lookup: lookup,
+          +            mayCreate: Database.canCreateLibraryKey,
+          +            generate: {
+          +                var key = [UInt8](repeating: 0, count: 32)
+          +                return SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess ? key : nil
+          +            }, insert: addOnly)
+               }
+           
+               static func addRestoreKeyIfAbsent(_ key: [UInt8]) -> Bool {
+          diff --git a/Sources/CedarNotes/Store/LibraryKeyResolution.swift b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
+          new file mode 100644
+          index 0000000..34b13f8
+          --- /dev/null
+          +++ b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
+          @@ -0,0 +1,25 @@
+          +/// Pure decision policy. The provider must report missing separately from all
+          +/// other errors and must provide an atomic add, not an update or upsert.
+          +enum LibraryKeyResolution {
+          +    enum Lookup { case valid([UInt8]), missing, unavailable }
+          +    enum Insert { case added, duplicate, failed }
+          +
+          +    static func resolve(lookup: () -> Lookup, mayCreate: () -> Bool,
+          +                        generate: () -> [UInt8]?, insert: ([UInt8]) -> Insert) -> [UInt8]? {
+          +        switch lookup() {
+          +        case .valid(let key): return key.count == 32 ? key : nil
+          +        case .unavailable: return nil
+          +        case .missing:
+          +            guard mayCreate(), let key = generate(), key.count == 32 else { return nil }
+          +            switch insert(key) {
+          +            case .added: return key
+          +            case .failed: return nil
+          +            case .duplicate:
+          +                // Another process won the creation race. Read its key; never
+          +                // replace it or return the unsaved random bytes.
+          +                guard case .valid(let winner) = lookup(), winner.count == 32 else { return nil }
+          +                return winner
+          +            }
+          +        }
+          +    }
+          +}
+          CEDAR_KEY_POLICY_PATCH
+          printf '%s  %s\n' 8010cb4c8d927793947090c8898ed696dfcaaec9c3f7930d2c8d5bbd9a6066e2 "$patch" | shasum -a 256 -c -
+          git apply --check "$patch"
+          git apply "$patch"
+          test "$(find . -type f | wc -l | tr -d ' ')" = 144
+          test ! -e config
+          if ! CI=true bash build.sh >"$work/build.log" 2>&1; then
+            echo 'FAIL: native build, details were not copied to public logs.'
+            exit 1
+          fi
+          app="$PWD/CedarNotes.app"
+          binary=Contents/MacOS/CedarNotes
+          archs="$(lipo -archs "$app/$binary")"
+          [[ " $archs " == *" x86_64 "* && " $archs " == *" arm64 "* ]]
+          codesign --verify --deep --strict "$app"
+          export CEDARNOTES_DB_DIR="$work/intel-fixture-db"
+          mkdir -p "$CEDARNOTES_DB_DIR"
+          if ! "$app/$binary" --updater-test >"$work/intel-updater-test.log" 2>&1; then
+            echo 'FAIL: Intel updater fixture checks. Raw fixture logs were not published.'
+            exit 1
+          fi
+          echo 'PASS: both slices compiled; updater fixture checks passed on Intel only.'
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=65).returncode)' "$app/$binary" --dbkey-test >"$work/intel-db-key-test.log" 2>&1; then
+            echo 'FAIL: Intel storage/key policy tests. Raw fixture logs were not published.'
+            exit 1
+          fi
+          echo 'PASS: Intel key safety, fresh/legacy storage, and encrypted DB fixtures.'
+          lipo -thin arm64 "$app/$binary" -output "$app/$binary.arm64"
+          mv "$app/$binary.arm64" "$app/$binary"
+          codesign --force --deep --sign - -r='designated => identifier "com.cedarnotes.app"' "$app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$app" 1.1.4
+          zip="$work/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          mkdir "$work/round-trip"
+          ditto -x -k "$zip" "$work/round-trip"
+          verify "$work/round-trip/CedarNotes.app" 1.1.4
+          diff -qr "$app" "$work/round-trip/CedarNotes.app"
+          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip)
+          printf '%s\n' 'PASS: Intel cross-build produced a strictly verified arm64-only bundle; ZIP round-trip passed.'
+          printf '%s\n' 'QA-only: no native arm64 launch, real recording grant, Calendar support or v1.1.3 upgrade claim.'
+          test ! -e config
+          grep -Fx '    static let clientID = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
+          grep -Fx '    static let clientSecret = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
+          python3 - "$work/round-trip/CedarNotes.app" <<'PY3'
+          import pathlib, re, sys
+          root=pathlib.Path(sys.argv[1])
+          required={"Contents/Info.plist","Contents/MacOS/CedarNotes","Contents/_CodeSignature/CodeResources","Contents/Resources/diarize.py","Contents/Resources/setup-diarization.sh"}
+          files={p.relative_to(root).as_posix():p for p in root.rglob("*") if p.is_file()}
+          assert required <= files.keys() <= required|{"Contents/Resources/AppIcon.icns"}
+          assert all(not p.is_symlink() for p in root.rglob("*"))
+          secrets=re.compile(rb"[A-Za-z0-9-]{25,}\.apps\.googleusercontent\.com|GOCSPX-[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+          assert not any(secrets.search(p.read_bytes()) for p in files.values()), "secret-pattern gate rejected the bundle"
+          print("PASS: only expected bundle files, with no configured Calendar client or matching secret patterns.")
+          PY3
+          out="$RUNNER_TEMP/cedarnotes-qa-output"
+          mkdir -m 700 "$out"
+          cp "$zip" "$out/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
+          hash=$(shasum -a 256 "$zip" | awk '{print $1}')
+          printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
+      - name: Retain the approved QA-only ZIP
+        id: retain
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Retrieve retained bytes from GitHub
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-retrieved
+      - name: Verify GitHub returned the exact installer ZIP
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ steps.package.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cedarnotes-qa-retrieved"
+          test "$(find . -type f | wc -l | tr -d ' ')" = 1
+          printf '%s  %s\n' "$EXPECTED_SHA" cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip | shasum -a 256 -c -
+          printf 'PASS: exact GitHub artifact retrieval. Inner ZIP SHA-256: %s\n' "$EXPECTED_SHA"
+  arm:
+    needs: intel
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - name: Download the exact previously retained QA ZIP
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          run-id: ${{ github.run_id }}
+          artifact-ids: ${{ needs.intel.outputs.artifact_id }}
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cedarnotes-pinned-qa
+      - name: Verify exact inner ZIP and signed arm64 bundle
+        shell: bash
+        env:
+          PINNED_INNER_SHA: ${{ needs.intel.outputs.sha256 }}
+          PINNED_ARTIFACT_ID: ${{ needs.intel.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$PINNED_INNER_SHA" =~ ^[0-9a-f]{64}$ && "$PINNED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          mkdir -m 700 "$work"
+          zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
+          test -f "$zip" && test ! -L "$zip"
+          test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
+          printf '%s  %s\n' "$PINNED_INNER_SHA" "$zip" | shasum -a 256 -c -
+          printf '%s\n' 'PASS: one pinned downloaded ZIP matches its expected inner SHA-256 before app execution.'
+          binary=Contents/MacOS/CedarNotes
+          mkdir "$work/extracted"
+          ditto -x -k "$zip" "$work/extracted"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$work/extracted/CedarNotes.app" 1.1.4
+          echo "PASS: exact, strictly signed arm64 candidate checks on this runner."
+      - name: Seed disposable library through exact old app
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          legacy="$work/legacy-v1.1.3.zip"
+          curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$legacy"
+          printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$legacy" | shasum -a 256 -c -
+          mkdir "$work/installed"
+          ditto -x -k "$legacy" "$work/installed"
+          installed="$work/installed/CedarNotes.app"
+          verify "$installed" 1.1.3
+          base="$work/public-fixture-base.tar.gz"
+          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$base"
+          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$base" | shasum -a 256 -c -
+          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
+          tar -xzf "$base" -C "$work" "$fixture_dir"
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=90).returncode)' "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
+            echo 'FAIL: v1.1.3 fixture seeding or self-test. Raw fixture logs were not published.'
+            exit 1
+          fi
+          export CEDARNOTES_DB_DIR="$work/seed/db"
+          mkdir -p "$CEDARNOTES_DB_DIR/audio"
+          printf '%s' 'synthetic recording marker' > "$CEDARNOTES_DB_DIR/audio/migration-fixture.wav"
+          defaults write com.cedarnotes.app askBeforeRecording -bool false
+          defaults write com.cedarnotes.app autoDetect -bool false
+          echo "PASS: exact v1.1.3 native self-test seeded the synthetic fixture and preferences."
+      - name: Place and verify exact candidate at same path
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          mv "$installed" "$work/rollback-v1.1.3.app"
+          ditto "$work/extracted/CedarNotes.app" "$installed"
+          verify "$installed" 1.1.4
+          cmp "$work/extracted/CedarNotes.app/$binary" "$installed/$binary"
+          echo "PASS: exact signed candidate placed at the original fixture path; executable bytes match."
+      - name: Run isolated candidate with bounded PID/launch/data diagnosis
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          export CEDARNOTES_DB_DIR="$work/seed/db"
+          rc=0
+          python3 - --seconds 45 --log "$work/candidate.log" --sample /usr/bin/sample --stack "$work/candidate.sample" -- "$installed/$binary" --migration-data-check <<'PY_WATCH' || rc=$?
+          #!/usr/bin/env python3
+          """Proposed hosted-runner diagnostic. No upload, raw console, database or stack output."""
+          import argparse
+          from pathlib import Path
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          # Map only known, non-sensitive messages. Never echo arbitrary runner logs.
+          MILESTONES = (
+              ('app init', 'app-init'),
+              ('Database init: open', 'database-open-start'),
+              ('database key: load', 'keychain-read-start'),
+              ('database key: loaded existing', 'existing-key-found'),
+              ('database key: created and stored', 'new-key-created'),
+              ('refusing to open the database unencrypted', 'key-unavailable'),
+              ('Database init: open ok', 'database-open-finished'),
+              ('PASS: existing encrypted library and transcripts are readable', 'library-readback'),
+              ('PASS: recording file remains byte-for-byte intact', 'recording-marker-readback'),
+              ('PASS: recording preferences retained', 'preferences-readback'),
+          )
+          STACK = {'keychain-security': ('SecItemCopyMatching', 'SecItemUpdate', 'SecItemAdd'),
+                   'sqlite-cipher': ('sqlite3_step', 'sqlite3_exec', 'sqlcipher'),
+                   'appkit': ('NSApplication', 'NSEvent', 'NSAlert'),
+                   'swift-initialization': ('swift_once', 'onceToken')}
+
+          def summary(log, stack=None):
+              txt = log.read_text(errors='replace')
+              lines = txt.splitlines()
+              for token, label in MILESTONES:
+                  for line in lines:
+                      if token in line and (label!='keychain-read-start' or 'database key: loaded' not in line):
+                          print(f'DIAG: {label} observed', flush=True)
+                          break
+              if stack and stack.exists():
+                  s = stack.read_text(errors='replace')
+                  for label, tokens in STACK.items():
+                      if any(t in s for t in tokens): print(f'DIAG: sample contains {label} frames', flush=True)
+
+          def run(a):
+              with a.log.open('xb') as log:
+                  # Keep the inherited session; use a distinct group only for cleanup.
+                  # Compatibility branch is for this single-threaded CLI on Python 3.10.
+                  group = ({'process_group': 0} if sys.version_info >= (3, 11)
+                           else {'preexec_fn': os.setpgrp})
+                  p = subprocess.Popen(a.command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **group)
+                  print('DIAG: candidate PID created', flush=True)
+                  try:
+                      status = p.wait(timeout=a.seconds)
+                  except subprocess.TimeoutExpired:
+                      print('FAIL: candidate PID was still alive at its own deadline', flush=True)
+                      if a.sample and a.sample.exists():
+                          try:
+                              subprocess.run([str(a.sample), str(p.pid), '2', '10', '-file', str(a.stack)],
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, timeout=6, check=False)
+                          except (subprocess.TimeoutExpired, OSError):
+                              print('DIAG: bounded native sample unavailable', flush=True)
+                      try:
+                          os.killpg(p.pid, signal.SIGTERM)
+                          p.wait(timeout=3)
+                      except ProcessLookupError:
+                          pass
+                      except subprocess.TimeoutExpired:
+                          try: os.killpg(p.pid, signal.SIGKILL)
+                          except ProcessLookupError: pass
+                          p.wait(timeout=3)
+                      summary(a.log, a.stack)
+                      return 124
+              print(f'DIAG: candidate PID exited with status {status}', flush=True)
+              summary(a.log)
+              return status if 0 <= status < 124 else 125
+
+          if __name__ == '__main__':
+              parser=argparse.ArgumentParser(description=__doc__)
+              parser.add_argument('--seconds',type=float,default=45)
+              parser.add_argument('--log',type=Path,required=True)
+              parser.add_argument('--sample',type=Path)
+              parser.add_argument('--stack',type=Path)
+              parser.add_argument('command',nargs='+')
+              args=parser.parse_args()
+              if args.sample and not args.stack:
+                  parser.error('--stack required when sampling')
+              raise SystemExit(run(args))
+          PY_WATCH
+          python3 - --log "$work/candidate.log" --status "$rc" <<'PY_ACCEPT'
+          #!/usr/bin/env python3
+          """Classify the patched CedarNotes readback using fixed, non-sensitive markers.
+
+          Reads only a private runner log. Does not run, sign, update or touch an app.
+          Pass the watcher's real process status. Exit 0 means only migration readback
+          passed, not LaunchServices, rollback, capture permissions or release readiness.
+          """
+          import argparse
+          import re
+          from pathlib import Path
+
+          EXPECTED = (
+              'PASS: existing encrypted library and transcripts are readable',
+              'PASS: recording file remains byte-for-byte intact',
+              'PASS: recording preferences retained',
+          )
+          LOOKUP = re.compile(r'CedarNotes: library key: lookup returned status (-?\d+)\s*$')
+          ERROR_NAMES = {0: 'success', -128: 'cancelled', -25291: 'keychain-unavailable',
+                         -25293: 'auth-failed', -25300: 'item-not-found',
+                         -25308: 'interaction-not-allowed', -34018: 'entitlement-error'}
+
+
+          def acceptance(lines, status):
+              lines = tuple(line.strip() for line in lines)
+              began = any(line.endswith('CedarNotes: library key: lookup entered') for line in lines)
+              results = [int(m[1]) for line in lines if (m := LOOKUP.search(line))]
+              add_attempt = any(line.endswith('CedarNotes: library key: add entered') for line in lines)
+              db_opened = any(line.endswith('CedarNotes: Database init: open ok') for line in lines)
+              fixture = tuple(item in lines for item in EXPECTED)
+              if not began:
+                  label = 'lookup-not-entered'
+              elif not results:
+                  label = 'lookup-entered-no-return'
+              else:
+                  label = 'lookup-returned-' + ERROR_NAMES.get(results[-1], 'other-error')
+              if add_attempt:
+                  label += '; unexpected-key-add-attempt'
+              if status != 0 or not began or results != [0] or add_attempt or not db_opened or not all(fixture):
+                  return False, label
+              return True, label
+
+
+          def main():
+              p = argparse.ArgumentParser(description=__doc__)
+              p.add_argument('--log', required=True, type=Path)
+              p.add_argument('--status', required=True, type=int)
+              a = p.parse_args()
+              with a.log.open(encoding='utf-8', errors='replace') as stream:
+                  ok, label = acceptance(stream, a.status)
+              print(('PASS' if ok else 'FAIL') + ': headless existing-key migration gate (' + label + ').')
+              return 0 if ok else 1
+
+
+          if __name__ == '__main__':
+              raise SystemExit(main())
+          PY_ACCEPT
+      - name: Back out old signed bundle even if candidate did not exit
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          if [ ! -d "$work/rollback-v1.1.3.app" ]; then
+            echo 'SKIP backout: previous bundle was not moved.'
+            exit 0
+          fi
+          if [ -e "$installed" ]; then mv "$installed" "$work/moved-candidate.app"; fi
+          mv "$work/rollback-v1.1.3.app" "$installed"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$installed" 1.1.3
+          printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$installed/$binary" | shasum -a 256 -c -
+          echo 'PASS: exact old signed bundle restored at its original fixture path; rollback launch/library not tested.'
+      - name: Delete private synthetic logs and fixture on runner
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/cedarnotes-exact-diag"
