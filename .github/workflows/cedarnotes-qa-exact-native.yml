@@ -1,13 +1,23 @@
 name: CedarNotes Keychain exact retained ARM QA
 on:
   workflow_dispatch:
+    inputs:
+      arm_label:
+        description: Standard free Apple-silicon runner
+        required: true
+        type: choice
+        default: xcode-27
+        options:
+          - xcode-27
+          - macos-26
+          - macos-15
 permissions:
   actions: read
   contents: read
 jobs:
   arm:
-    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
-    runs-on: xcode-27
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main' && contains(fromJSON('["xcode-27","macos-26","macos-15"]'), inputs.arm_label)
+    runs-on: ${{ inputs.arm_label }}
     timeout-minutes: 12
     steps:
       - name: Download the exact previously retained QA ZIP
