@@ -1,0 +1,714 @@
+name: CedarNotes startup visual fixture (Intel QA only)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  visuals:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - name: Get source archive
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Apply reviewed patches, run startup phase tests, compile native visual fixture
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(uname -m)" = x86_64
+          archive="$GITHUB_WORKSPACE/cedarnotes-reviewed-source.tar.gz"
+          printf '%s  %s\n' 67edf6fe50aeeca652f5611cf425f06fbbe8d0f354aa6b61ad18b7f9b456d6e5 "$archive" | shasum -a 256 -c -
+          work="$RUNNER_TEMP/cedar-startup-visual-build"
+          mkdir -m 700 "$work"
+          tar -xzf "$archive" -C "$work"
+          cd "$work/cedarnotes"
+          test ! -e config
+          cat > "$work/fixture-1.patch" <<'CEDAR_PATCH_1'
+          diff --git a/Sources/CedarNotes/CedarNotesApp.swift b/Sources/CedarNotes/CedarNotesApp.swift
+          index 2fbc8a0..66ef625 100644
+          --- a/Sources/CedarNotes/CedarNotesApp.swift
+          +++ b/Sources/CedarNotes/CedarNotesApp.swift
+          @@ -8,6 +8,7 @@ struct CedarNotesApp: App {
+           
+               @MainActor init() {
+                   LaunchLog.log("app init")
+          +        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
+                   BackupFilePanels.offerFreshRestore()
+                   // Headless CI verification: these flags run checks and exit before any
+                   // UI or app state comes up.
+          @@ -23,7 +24,6 @@ struct CedarNotesApp: App {
+                   if SelfTest.speakerTagTestInvoked { SelfTest.runSpeakerTagTest() }
+                   if SelfTest.dbkeyTestInvoked { SelfTest.runDBKeyTest() }
+                   if SelfTest.updaterTestInvoked { SelfTest.runUpdaterTest() }
+          -        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
+                   if let i = CommandLine.arguments.firstIndex(of: "--updater-install-test"), CommandLine.arguments.count > i + 2 {
+                       SelfTest.runUpdaterInstallTest(zip: CommandLine.arguments[i + 1], target: CommandLine.arguments[i + 2])
+                   }
+          diff --git a/Sources/CedarNotes/SelfTest.swift b/Sources/CedarNotes/SelfTest.swift
+          index 99698af..354bae9 100644
+          --- a/Sources/CedarNotes/SelfTest.swift
+          +++ b/Sources/CedarNotes/SelfTest.swift
+          @@ -4,6 +4,7 @@ import AVFoundation
+           import ScreenCaptureKit
+           import CSQLCipher
+           import CryptoKit
+          +import Security
+           
+           /// Headless runtime verification modes, used by CI:
+           ///   CedarNotes --selftest <fixturesDir> <workDir>   import -> SQLite -> export + permission probes
+          @@ -404,6 +405,48 @@ enum SelfTest {
+                       sqlite3_exec(h, "SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK
+                   }
+           
+          +        // Pure policy checks: errors never create or replace a real item.
+          +        do {
+          +            typealias Policy = LibraryKeyResolution
+          +            var creates = 0
+          +            let onGenerate = { creates += 1; return keyB }
+          +            let onInsert: ([UInt8]) -> Policy.Insert = { _ in creates += 10; return .added }
+          +            check("key policy: valid existing key is reused",
+          +                  Policy.resolve(lookup: { .valid(keyA) }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == keyA && creates == 0)
+          +            check("key policy: failed and malformed reads never write a key",
+          +                  [.unavailable, .valid([1])].allSatisfy { (probe: Policy.Lookup) in
+          +                      Policy.resolve(lookup: { probe }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == nil
+          +                  } && creates == 0)
+          +            check("key policy: missing key for existing encrypted storage never writes",
+          +                  Policy.resolve(lookup: { .missing }, mayCreate: { false }, generate: onGenerate, insert: onInsert) == nil && creates == 0)
+          +            check("key policy: fresh missing item is added once",
+          +                  Policy.resolve(lookup: { .missing }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == keyB && creates == 11)
+          +            var attempts = 0
+          +            check("key policy: duplicate insert reuses the winner's key",
+          +                  Policy.resolve(lookup: { attempts += 1; return attempts == 1 ? .missing : .valid(keyA) },
+          +                                 mayCreate: { true }, generate: { keyB }, insert: { _ in .duplicate }) == keyA && attempts == 2)
+          +        }
+          +        do {
+          +            let fm = FileManager.default
+          +            let root = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("key-create-policy", isDirectory: true)
+          +            do {
+          +                try fm.createDirectory(at: root, withIntermediateDirectories: false)
+          +                check("key storage: a fresh directory qualifies", Database.canCreateLibraryKey(in: root))
+          +                let file = root.appendingPathComponent("cedarnotes.sqlite")
+          +                let sidecar = root.appendingPathComponent("cedarnotes.sqlite-wal")
+          +                try Data([1, 2, 3]).write(to: file)
+          +                check("key storage: unreadable database does not qualify", !Database.canCreateLibraryKey(in: root))
+          +                try fm.removeItem(at: file)
+          +                if let h = openRaw(file.path, key: nil) {
+          +                    sqlite3_exec(h, "CREATE TABLE meetings(id INTEGER PRIMARY KEY);", nil, nil, nil)
+          +                    sqlite3_close(h)
+          +                    check("key storage: verified legacy plaintext still qualifies", Database.canCreateLibraryKey(in: root))
+          +                    try Data([1]).write(to: sidecar)
+          +                    check("key storage: a pending sidecar denies key creation", !Database.canCreateLibraryKey(in: root))
+          +                } else { check("key storage: create plaintext fixture", false) }
+          +            } catch { check("key storage: fixture created", false) }
+          +        }
+          +
+                   // 1. Write through the keyed codec.
+                   let encPath = dir + "/enc.sqlite"
+                   if let h = openRaw(encPath, key: keyA) {
+          @@ -1309,10 +1352,17 @@ extension SelfTest {
+                       print("FAIL: migration check requires an isolated fixture library")
+                       exit(1)
+                   }
+          +        // This process only runs a disposable migration probe and exits. File-
+          +        // based Keychain can put up its own unlock/ACL UI in headless sessions.
+          +        // Do not install this process-wide setting on the production UI path.
+          +        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
+          +            print("FAIL: could not disable Keychain UI in the isolated probe")
+          +            exit(1)
+          +        }
+                   let meetings = Database.shared.meetings()
+                   let segmentCount = meetings.reduce(0) { $0 + Database.shared.segments(meetingId: $1.id).count }
+                   let expectedAudio = Data("synthetic recording marker".utf8)
+          -        let audio = try? Data(contentsOf: Database.audioDirectory().appendingPathComponent("migration-fixture.wav"))
+          +        let audio = try? Data(contentsOf: Database.storageDirectory().appendingPathComponent("audio/migration-fixture.wav"))
+                   let prefs = UserDefaults(suiteName: "com.cedarnotes.app")
+                   let checks = [
+                       ("existing encrypted library and transcripts are readable", meetings.count == 4 && segmentCount > 0),
+          diff --git a/Sources/CedarNotes/Store/Database.swift b/Sources/CedarNotes/Store/Database.swift
+          index c7f61b8..e21e148 100644
+          --- a/Sources/CedarNotes/Store/Database.swift
+          +++ b/Sources/CedarNotes/Store/Database.swift
+          @@ -69,6 +69,65 @@ final class Database {
+                   LaunchLog.log("Database init: open ok")
+               }
+           
+          +    /// A missing Keychain item is not permission to make an unreadable
+          +    /// encrypted library look new. Inspect backing storage without writes.
+          +    static func canCreateLibraryKey() -> Bool { canCreateLibraryKey(in: storageDirectory()) }
+          +
+          +    static func canCreateLibraryKey(in dir: URL) -> Bool {
+          +        let file = dir.appendingPathComponent("cedarnotes.sqlite")
+          +        do {
+          +            // attributesOfItem does not silently collapse filesystem errors
+          +            // into "missing" and lets us reject nonregular files/symlinks.
+          +            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+          +            guard attrs[.type] as? FileAttributeType == .typeRegular else { return false }
+          +            // Only a legacy, independently readable plaintext DB qualifies.
+          +            // immutable=1 prevents SQLite from creating/altering WAL/SHM.
+          +            // Block out-of-band or pending sidecars rather than ignoring them.
+          +            guard sidecarsAreAbsent(file) else { return false }
+          +            let fd = try FileHandle(forReadingFrom: file)
+          +            defer { try? fd.close() }
+          +            guard try fd.read(upToCount: 16) == Data("SQLite format 3\0".utf8) else { return false }
+          +            var h: OpaquePointer?
+          +            let uri = file.absoluteString + "?mode=ro&immutable=1"
+          +            let result = sqlite3_open_v2(uri, &h, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+          +            defer { if let h { sqlite3_close(h) } }
+          +            guard result == SQLITE_OK, let h else { return false }
+          +            var stmt: OpaquePointer?
+          +            defer { if let stmt { sqlite3_finalize(stmt) } }
+          +            guard sqlite3_prepare_v2(h, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meetings';", -1, &stmt, nil) == SQLITE_OK,
+          +                  let stmt, sqlite3_step(stmt) == SQLITE_ROW else { return false }
+          +            return sqlite3_column_int(stmt, 0) == 1
+          +        } catch {
+          +            guard isMissingStorage(error), sidecarsAreAbsent(file) else { return false }
+          +            // A library interrupted before its DB was restored may still
+          +            // contain encrypted audio or recovery files. Keep their key safe.
+          +            do {
+          +                let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+          +                return entries.isEmpty
+          +            } catch {
+          +                return isMissingStorage(error)
+          +            }
+          +        }
+          +    }
+          +
+          +    private static func isMissingStorage(_ error: Error) -> Bool {
+          +        let e = error as NSError
+          +        return e.domain == NSCocoaErrorDomain &&
+          +            (e.code == NSFileNoSuchFileError || e.code == NSFileReadNoSuchFileError)
+          +    }
+          +
+          +    private static func sidecarsAreAbsent(_ file: URL) -> Bool {
+          +        for suffix in ["-wal", "-shm", "-journal", ".encrypted"] {
+          +            do {
+          +                _ = try FileManager.default.attributesOfItem(atPath: file.path + suffix)
+          +                return false
+          +            } catch {
+          +                if !isMissingStorage(error) { return false }
+          +            }
+          +        }
+          +        return true
+          +    }
+          +
+               /// Open with the encryption key applied. Any later statement verifies it.
+               static func openKeyed(path: String, key: [UInt8], into handle: inout OpaquePointer?) -> Bool {
+                   var h: OpaquePointer?
+          diff --git a/Sources/CedarNotes/Store/DatabaseKey.swift b/Sources/CedarNotes/Store/DatabaseKey.swift
+          index c0749e6..06c9b51 100644
+          --- a/Sources/CedarNotes/Store/DatabaseKey.swift
+          +++ b/Sources/CedarNotes/Store/DatabaseKey.swift
+          @@ -9,25 +9,52 @@ enum DatabaseKey {
+               private static let service = "com.cedarbench.cedarnotes.dbkey"
+               private static let account = "database"
+           
+          -    /// The raw 32-byte key, or nil when the Keychain refuses.
+          +    /// Stay in the existing macOS file-based Keychain namespace. Do not pass
+          +    /// a data-protection selector or access group on the first upgrade.
+          +    private static func itemQuery() -> [String: Any] {
+          +        [kSecClass as String: kSecClassGenericPassword,
+          +         kSecAttrService as String: service,
+          +         kSecAttrAccount as String: account]
+          +    }
+          +
+          +    private static func lookup() -> LibraryKeyResolution.Lookup {
+          +        var query = itemQuery()
+          +        query[kSecReturnData as String] = true
+          +        query[kSecMatchLimit as String] = kSecMatchLimitOne
+          +        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+          +        var result: CFTypeRef?
+          +        LaunchLog.log("library key: lookup entered")
+          +        let status = SecItemCopyMatching(query as CFDictionary, &result)
+          +        LaunchLog.log("library key: lookup returned status \(status)")
+          +        if status == errSecItemNotFound { return .missing }
+          +        guard status == errSecSuccess, let data = result as? Data,
+          +              let value = String(data: data, encoding: .utf8),
+          +              let key = fromHex(value), key.count == 32 else { return .unavailable }
+          +        return .valid(key)
+          +    }
+          +
+          +    private static func addOnly(_ key: [UInt8]) -> LibraryKeyResolution.Insert {
+          +        var item = itemQuery()
+          +        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+          +        item[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+          +        item[kSecValueData as String] = Data(toHex(key).utf8)
+          +        LaunchLog.log("library key: add entered")
+          +        let status = SecItemAdd(item as CFDictionary, nil)
+          +        LaunchLog.log("library key: add returned status \(status)")
+          +        if status == errSecSuccess { return .added }
+          +        if status == errSecDuplicateItem { return .duplicate }
+          +        return .failed
+          +    }
+          +
+          +    /// Return no key if lookup was denied, corrupt, or inconclusive. A new key
+          +    /// is allowed only for a verified fresh or legacy plaintext database.
+               static func loadOrCreate() -> [UInt8]? {
+          -        LaunchLog.log("database key: load")
+          -        if let hex = KeychainStore.load(account: account, service: service),
+          -           let key = fromHex(hex), key.count == 32 {
+          -            LaunchLog.log("database key: loaded existing")
+          -            return key
+          -        }
+          -        var key = [UInt8](repeating: 0, count: 32)
+          -        guard SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess else {
+          -            LaunchLog.log("database key: could not generate")
+          -            return nil
+          -        }
+          -        guard KeychainStore.save(toHex(key), account: account, service: service, thisDeviceOnly: true) else {
+          -            LaunchLog.log("database key: could not store in the Keychain")
+          -            return nil
+          -        }
+          -        LaunchLog.log("database key: created and stored")
+          -        return key
+          +        LibraryKeyResolution.resolve(lookup: lookup,
+          +            mayCreate: Database.canCreateLibraryKey,
+          +            generate: {
+          +                var key = [UInt8](repeating: 0, count: 32)
+          +                return SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess ? key : nil
+          +            }, insert: addOnly)
+               }
+           
+               static func addRestoreKeyIfAbsent(_ key: [UInt8]) -> Bool {
+          diff --git a/Sources/CedarNotes/Store/LibraryKeyResolution.swift b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
+          new file mode 100644
+          index 0000000..34b13f8
+          --- /dev/null
+          +++ b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
+          @@ -0,0 +1,25 @@
+          +/// Pure decision policy. The provider must report missing separately from all
+          +/// other errors and must provide an atomic add, not an update or upsert.
+          +enum LibraryKeyResolution {
+          +    enum Lookup { case valid([UInt8]), missing, unavailable }
+          +    enum Insert { case added, duplicate, failed }
+          +
+          +    static func resolve(lookup: () -> Lookup, mayCreate: () -> Bool,
+          +                        generate: () -> [UInt8]?, insert: ([UInt8]) -> Insert) -> [UInt8]? {
+          +        switch lookup() {
+          +        case .valid(let key): return key.count == 32 ? key : nil
+          +        case .unavailable: return nil
+          +        case .missing:
+          +            guard mayCreate(), let key = generate(), key.count == 32 else { return nil }
+          +            switch insert(key) {
+          +            case .added: return key
+          +            case .failed: return nil
+          +            case .duplicate:
+          +                // Another process won the creation race. Read its key; never
+          +                // replace it or return the unsaved random bytes.
+          +                guard case .valid(let winner) = lookup(), winner.count == 32 else { return nil }
+          +                return winner
+          +            }
+          +        }
+          +    }
+          +}
+          CEDAR_PATCH_1
+          printf '%s  %s\n' 8010cb4c8d927793947090c8898ed696dfcaaec9c3f7930d2c8d5bbd9a6066e2 "$work/fixture-1.patch" | shasum -a 256 -c -
+          git apply --check "$work/fixture-1.patch"
+          git apply "$work/fixture-1.patch"
+          cat > "$work/fixture-2.patch" <<'CEDAR_PATCH_2'
+          diff --git a/Sources/CedarNotes/AppState.swift b/Sources/CedarNotes/AppState.swift
+          index 1ce600c..bb25b30 100644
+          --- a/Sources/CedarNotes/AppState.swift
+          +++ b/Sources/CedarNotes/AppState.swift
+          @@ -29,6 +29,8 @@ final class AppState: ObservableObject {
+               @Published var liveOthers: String = ""
+               @Published var meetings: [Meeting] = []
+               @Published var statusLine: String = ""
+          +    @Published private(set) var startupLibraryPhase = LibraryStartupPhase.opening
+          +    var startupLibraryReady: Bool { startupLibraryPhase == .ready }
+               @Published private(set) var captureNotices: [Int64: String] = [:]
+               @Published var importStatus: String = ""
+               @Published var autoDetect: Bool {
+          @@ -80,7 +82,6 @@ final class AppState: ObservableObject {
+                   autoDetect = UserDefaults.standard.object(forKey: "autoDetect") as? Bool ?? true
+                   askBeforeRecording = UserDefaults.standard.object(forKey: "askBeforeRecording") as? Bool ?? true
+                   statusLine = "Starting…"
+          -        startDetector()
+                   // Stop and save the recording when the Mac goes to sleep.
+                   sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                       Task { @MainActor in
+          @@ -94,22 +95,45 @@ final class AppState: ObservableObject {
+                   // immediately and the meeting list fills in when the database is ready.
+                   LaunchLog.log("AppState init: warming database on a background thread")
+                   DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+          -            _ = Database.shared
+          -            LaunchLog.log("Database warmup finished")
+          +            let ready = Database.shared.isOpen
+          +            LaunchLog.log("Database warmup returned (open: \(ready))")
+                       DispatchQueue.main.async {
+                           guard let self else { return }
+          +                self.startupLibraryPhase = self.startupLibraryPhase.didFinish(opened: ready)
+          +                guard self.startupLibraryReady else {
+          +                    self.statusLine = ""
+          +                    return
+          +                }
+          +                self.statusLine = ""
+                           self.reloadMeetings()
+          -                if self.statusLine == "Starting…" { self.statusLine = "" }
+          +                self.startDetector()
+                           self.recoverAndBackfill()
+          +                self.refreshLegacyEntitiesAfterLibraryOpen()
+                           FeatureLifecycle.start()
+                       }
+                   }
+                   // If the Keychain stalls the warmup (locked login keychain), say so
+                   // instead of showing "Starting…" forever.
+                   DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+          -            guard let self, self.statusLine == "Starting…" else { return }
+          -            LaunchLog.log("Database warmup still pending after 15s (keychain locked?)")
+          -            self.statusLine = "Setup is waiting on your Mac's Keychain. If this stays, restart CedarNotes after unlocking your login keychain."
+          +            guard let self, self.startupLibraryPhase == .opening else { return }
+          +            LaunchLog.log("Database warmup still pending after 15s")
+          +            self.startupLibraryPhase = self.startupLibraryPhase.deadlineElapsed()
+          +            self.statusLine = ""
+          +        }
+          +    }
+          +
+          +    private func refreshLegacyEntitiesAfterLibraryOpen() {
+          +        guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--") }),
+          +              !UserDefaults.standard.bool(forKey: "cedarnotes.entities.v2") else { return }
+          +        Task { @MainActor [weak self] in
+          +            try? await Task.sleep(nanoseconds: 4_000_000_000)
+          +            guard let self, !Task.isCancelled else { return }
+          +            for m in Database.shared.meetings() {
+          +                EntityExtractor.refresh(meetingId: m.id, title: m.title)
+          +                await Task.yield()
+          +            }
+          +            UserDefaults.standard.set(true, forKey: "cedarnotes.entities.v2")
+          +            self.reloadMeetings()
+                   }
+               }
+           
+          @@ -336,7 +360,7 @@ final class AppState: ObservableObject {
+               // MARK: - Recording control
+           
+               func startPhoneRecording() {
+          -        guard case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
+          +        guard startupLibraryReady, case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
+                   guard let key = DatabaseKey.loadOrCreate() else {
+                       statusLine = "Speakerphone recording was not started: the encryption key is unavailable."
+                       return
+          @@ -380,7 +404,7 @@ final class AppState: ObservableObject {
+           
+               /// Start recording. `manual` means the user clicked start; auto-detect will not stop it.
+               func startRecording(appName: String, manual: Bool, resumeMeetingId: Int64? = nil) {
+          -        guard case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
+          +        guard startupLibraryReady, case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
+                   if let resumeMeetingId,
+                      Database.shared.meetings().first(where: { $0.id == resumeMeetingId }) .map({ RecordedAudioSource.supportsQuotePlayback($0.appName) }) ?? false {
+                       statusLine = "Start a new speakerphone recording to capture another call."
+          diff --git a/Sources/CedarNotes/CedarNotesApp.swift b/Sources/CedarNotes/CedarNotesApp.swift
+          index 66ef625..76941a6 100644
+          --- a/Sources/CedarNotes/CedarNotesApp.swift
+          +++ b/Sources/CedarNotes/CedarNotesApp.swift
+          @@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+                   // The hosting view must not drive the window size: SwiftUI content that
+                   // grows (an update notice, long text) used to stretch the window off
+                   // the screen and block resizing.
+          -        let hosting = NSHostingView(rootView: ContentView().environmentObject(AppState.shared))
+          +        let hosting = NSHostingView(rootView: LibraryStartupView().environmentObject(AppState.shared))
+                   hosting.sizingOptions = []
+                   window.contentView = hosting
+                   window.contentMinSize = NSSize(width: 720, height: 480)
+          @@ -215,18 +215,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+                   NSApp.setActivationPolicy(.regular)
+                   showHostedWindow()
+                   DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { UpdateMenu.shared.keepInstalled() }
+          -        // One time: redo People/Companies for existing calls with the stricter filter.
+          -        if !CommandLine.arguments.contains(where: { $0.hasPrefix("--") }), !UserDefaults.standard.bool(forKey: "cedarnotes.entities.v2") {
+          -            Task { @MainActor in
+          -                try? await Task.sleep(nanoseconds: 4_000_000_000)
+          -                for m in Database.shared.meetings() {
+          -                    EntityExtractor.refresh(meetingId: m.id, title: m.title)
+          -                    await Task.yield()
+          -                }
+          -                UserDefaults.standard.set(true, forKey: "cedarnotes.entities.v2")
+          -                AppState.shared.reloadMeetings()
+          -            }
+          -        }
+                   // CI verification hook: force the main window visible so a headless
+                   // screenshot can prove the UI renders.
+                   if CommandLine.arguments.contains("--show-window") {
+          diff --git a/Sources/CedarNotes/Store/Database.swift b/Sources/CedarNotes/Store/Database.swift
+          index e21e148..102530f 100644
+          --- a/Sources/CedarNotes/Store/Database.swift
+          +++ b/Sources/CedarNotes/Store/Database.swift
+          @@ -34,6 +34,7 @@ struct SearchHit: Identifiable, Hashable {
+           final class Database {
+               static let shared = Database()
+               private var db: OpaquePointer?
+          +    var isOpen: Bool { db != nil }
+           
+               private init() {
+                   LaunchLog.log("Database init: open")
+          @@ -59,6 +60,8 @@ final class Database {
+                       guard Database.migratePlaintextToEncrypted(path: path, key: key),
+                             Database.openKeyed(path: path, key: key, into: &db),
+                             Database.readsWithKey(db) else {
+          +                if let db { sqlite3_close(db) }
+          +                db = nil
+                           NSLog("CedarNotes: existing database is not readable (wrong key or corrupt); leaving it untouched")
+                           return
+                       }
+          diff --git a/Sources/CedarNotes/Store/LibraryStartupPhase.swift b/Sources/CedarNotes/Store/LibraryStartupPhase.swift
+          new file mode 100644
+          index 0000000..e2e7924
+          --- /dev/null
+          +++ b/Sources/CedarNotes/Store/LibraryStartupPhase.swift
+          @@ -0,0 +1,30 @@
+          +/// Launch status is independent from live capture text. No phase except ready
+          +/// may instantiate a database-backed view or arm automatic capture.
+          +enum LibraryStartupPhase: Equatable {
+          +    case opening, waiting, unavailable, ready
+          +
+          +    func deadlineElapsed() -> Self { self == .opening ? .waiting : self }
+          +
+          +    func didFinish(opened: Bool) -> Self {
+          +        guard self == .opening || self == .waiting else { return self }
+          +        return opened ? .ready : .unavailable
+          +    }
+          +
+          +    var pill: String {
+          +        switch self {
+          +        case .opening: return "Opening library"
+          +        case .waiting: return "Still opening"
+          +        case .unavailable: return "Library unavailable"
+          +        case .ready: return "Ready"
+          +        }
+          +    }
+          +
+          +    var notice: String? {
+          +        switch self {
+          +        case .opening: return "Opening your library…"
+          +        case .waiting: return "CedarNotes is still waiting for the library. Check your Mac's Keychain if this persists."
+          +        case .unavailable: return "CedarNotes could not open your library. No recording was started. Check your Mac's Keychain, then reopen CedarNotes."
+          +        case .ready: return nil
+          +        }
+          +    }
+          +}
+          diff --git a/Sources/CedarNotes/UI/ContentView.swift b/Sources/CedarNotes/UI/ContentView.swift
+          index dc56fde..7791da7 100644
+          --- a/Sources/CedarNotes/UI/ContentView.swift
+          +++ b/Sources/CedarNotes/UI/ContentView.swift
+          @@ -2,6 +2,30 @@ import SwiftUI
+           import UniformTypeIdentifiers
+           import AppKit
+           
+          +/// Do not instantiate database-backed views until the background warmup finishes.
+          +struct LibraryStartupView: View {
+          +    @EnvironmentObject private var state: AppState
+          +
+          +    var body: some View {
+          +        if state.startupLibraryReady {
+          +            ContentView()
+          +        } else {
+          +            VStack(spacing: 14) {
+          +                AppIconMark(size: 40)
+          +                if let notice = state.startupLibraryPhase.notice {
+          +                    Text(notice)
+          +                        .multilineTextAlignment(.center)
+          +                        .foregroundStyle(.secondary)
+          +                        .fixedSize(horizontal: false, vertical: true)
+          +                        .accessibilityIdentifier("libraryStartupNotice")
+          +                }
+          +            }
+          +            .padding(28)
+          +            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          +        }
+          +    }
+          +}
+          +
+           struct ContentView: View {
+               @EnvironmentObject private var state: AppState
+               private var selection: Binding<Meeting.ID?> {
+          diff --git a/Sources/CedarNotes/UI/MenuBarView.swift b/Sources/CedarNotes/UI/MenuBarView.swift
+          index a54ca9b..a42f03e 100644
+          --- a/Sources/CedarNotes/UI/MenuBarView.swift
+          +++ b/Sources/CedarNotes/UI/MenuBarView.swift
+          @@ -24,8 +24,8 @@ struct MenuBarView: View {
+                           .buttonStyle(.plain)
+                           .padding(.bottom, 10)
+                           .help("Open the live transcript")
+          -            } else if !state.statusLine.isEmpty {
+          -                Text(state.statusLine)
+          +            } else if let message = state.startupLibraryPhase.notice ?? (state.statusLine.isEmpty ? nil : state.statusLine) {
+          +                Text(message)
+                               .font(.caption)
+                               .foregroundStyle(.secondary)
+                               .padding(.bottom, 10)
+          @@ -119,7 +119,8 @@ struct MenuBarView: View {
+                       Spacer()
+                       switch state.recording {
+                       case .idle:
+          -                StatusPill(text: "Ready", color: CedarTheme.accent)
+          +                StatusPill(text: state.startupLibraryPhase.pill,
+          +                           color: state.startupLibraryReady ? CedarTheme.accent : .orange)
+                       case .starting:
+                           StatusPill(text: "Starting", color: .orange, pulsing: true)
+                       case .recording(let meetingId, _, _):
+          @@ -156,7 +157,7 @@ struct MenuBarView: View {
+                   .buttonStyle(.borderedProminent)
+                   .tint(buttonColor)
+                   .controlSize(.large)
+          -        .disabled(state.recording == .starting)
+          +        .disabled(!state.startupLibraryReady || state.recording == .starting)
+               }
+           
+               private var buttonSymbol: String {
+          CEDAR_PATCH_2
+          printf '%s  %s\n' 49fede2d38855f9737cc853e4d35c16880219a9efa37c5f665550c552cee1726 "$work/fixture-2.patch" | shasum -a 256 -c -
+          git apply --check "$work/fixture-2.patch"
+          git apply "$work/fixture-2.patch"
+          cat > "$work/fixture-3.patch" <<'CEDAR_PATCH_3'
+          diff --git a/Sources/CedarNotes/AppState.swift b/Sources/CedarNotes/AppState.swift
+          index bb25b30..8dd197d 100644
+          --- a/Sources/CedarNotes/AppState.swift
+          +++ b/Sources/CedarNotes/AppState.swift
+          @@ -82,6 +82,11 @@ final class AppState: ObservableObject {
+                   autoDetect = UserDefaults.standard.object(forKey: "autoDetect") as? Bool ?? true
+                   askBeforeRecording = UserDefaults.standard.object(forKey: "askBeforeRecording") as? Bool ?? true
+                   statusLine = "Starting…"
+          +        if let phase = LibraryStartupWindowFixture.phase {
+          +            startupLibraryPhase = phase
+          +            statusLine = ""
+          +            return // synthetic view: no Database, Keychain, detector or capture
+          +        }
+                   // Stop and save the recording when the Mac goes to sleep.
+                   sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                       Task { @MainActor in
+          diff --git a/Sources/CedarNotes/CedarNotesApp.swift b/Sources/CedarNotes/CedarNotesApp.swift
+          index 76941a6..5218f1d 100644
+          --- a/Sources/CedarNotes/CedarNotesApp.swift
+          +++ b/Sources/CedarNotes/CedarNotesApp.swift
+          @@ -50,6 +50,22 @@ struct CedarNotesApp: App {
+               }
+           }
+           
+          +/// Temporary native visual fixture only. Exclude from any shipping archive.
+          +enum LibraryStartupWindowFixture {
+          +    static let phase: LibraryStartupPhase? = {
+          +        let env = ProcessInfo.processInfo.environment
+          +        guard env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted",
+          +              env["CEDARNOTES_DB_DIR"]?.isEmpty == false,
+          +              CommandLine.arguments.contains("--startup-window-fixture") else { return nil }
+          +        switch env["CEDARNOTES_STARTUP_FIXTURE_PHASE"] {
+          +        case "opening": return .opening
+          +        case "waiting": return .waiting
+          +        case "unavailable": return .unavailable
+          +        default: return nil
+          +        }
+          +    }()
+          +}
+          +
+           @MainActor
+           final class AppDelegate: NSObject, NSApplicationDelegate {
+               private var hostedWindow: NSWindow?
+          @@ -208,6 +224,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
+           
+               func applicationDidFinishLaunching(_ notification: Notification) {
+                   LaunchLog.log("didFinishLaunching")
+          +        if LibraryStartupWindowFixture.phase != nil {
+          +            NSApp.setActivationPolicy(.regular)
+          +            showHostedWindow()
+          +            guard let window = hostedWindow, window.windowNumber > 0 else { exit(2) }
+          +            FileHandle.standardOutput.write(Data("STARTUP_FIXTURE_WINDOW \(window.windowNumber)\n".utf8))
+          +            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { exit(0) }
+          +            return
+          +        }
+                   if CommandLine.arguments.contains("--window-test") { runWindowTest(); return }
+                   // Dock icon always visible while running so it's obvious the app is up;
+                   // the menu bar icon remains for quick access. The main window opens at
+          CEDAR_PATCH_3
+          printf '%s  %s\n' f0f4891ccdcaa410938767110b969d018d703f6b336057d8527d462434c589ad "$work/fixture-3.patch" | shasum -a 256 -c -
+          git apply --check "$work/fixture-3.patch"
+          git apply "$work/fixture-3.patch"
+          cat > "$work/main.swift" <<'SWIFT_FIXTURE'
+          precondition(LibraryStartupPhase.opening.deadlineElapsed() == .waiting)
+          precondition(LibraryStartupPhase.waiting.deadlineElapsed() == .waiting)
+          precondition(LibraryStartupPhase.opening.didFinish(opened: false) == .unavailable)
+          precondition(LibraryStartupPhase.waiting.didFinish(opened: false) == .unavailable)
+          precondition(LibraryStartupPhase.opening.didFinish(opened: true) == .ready)
+          precondition(LibraryStartupPhase.waiting.didFinish(opened: true) == .ready)
+          precondition(LibraryStartupPhase.ready.deadlineElapsed() == .ready)
+          precondition(LibraryStartupPhase.unavailable.deadlineElapsed() == .unavailable)
+          precondition(LibraryStartupPhase.ready.notice == nil)
+          precondition(LibraryStartupPhase.opening.pill != LibraryStartupPhase.unavailable.pill)
+          print("PASS: startup state transitions and terminal controls")
+          SWIFT_FIXTURE
+          swiftc Sources/CedarNotes/Store/LibraryStartupPhase.swift "$work/main.swift" -o "$work/phase-test"
+          "$work/phase-test"
+          if ! CI=false bash build.sh >"$work/build.log" 2>&1; then
+            echo 'FAIL: native startup fixture build; raw log not copied.'
+            exit 1
+          fi
+          codesign --verify --deep --strict CedarNotes.app
+      - name: Capture three synthetic CedarNotes windows only
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedar-startup-visual-build"
+          cat > "$work/window-fixture.sh" <<'CEDAR_WINDOW_FIXTURE'
+          #!/bin/bash
+          # For a disposable hosted macOS job and the test-only visual patch. No release
+          # build uses this. Only synthetic CedarNotes window pixels are captured.
+          set -euo pipefail
+          umask 077
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "${GITHUB_ACTIONS:-}" = true
+          app=${1:?pass the app executable}
+          output=${2:?pass a new screenshot directory}
+          work=$(mktemp -d "$RUNNER_TEMP/cedarnotes-startup-ui.XXXXXXXX")
+          child=
+          cleanup() {
+            if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          mkdir -m 700 "$output"
+          for phase in opening waiting unavailable; do
+            mkdir -m 700 "$work/db-$phase"
+            CEDARNOTES_DB_DIR="$work/db-$phase" CEDARNOTES_STARTUP_FIXTURE_PHASE="$phase" \
+              "$app" --startup-window-fixture >"$work/$phase.log" 2>&1 &
+            child=$!
+            wid=
+            for i in 1 2 3 4 5 6 7 8 9 10; do
+              wid=$(awk '/^STARTUP_FIXTURE_WINDOW [1-9][0-9]*$/ { print $2; exit }' "$work/$phase.log")
+              if [ -n "$wid" ]; then break; fi
+              kill -0 "$child" 2>/dev/null || break
+              sleep 0.5
+            done
+            if ! [[ "$wid" =~ ^[1-9][0-9]*$ ]]; then
+              echo "FAIL: no CedarNotes window identifier for phase $phase. No raw log copied."
+              exit 1
+            fi
+            sleep 1
+            screencapture -x -o -l "$wid" "$output/startup-$phase.png"
+            test -s "$output/startup-$phase.png"
+            dimensions=$(sips -g pixelWidth -g pixelHeight "$output/startup-$phase.png" | awk '/pixel(Width|Height):/ { print $2 }' | xargs)
+            case "$dimensions" in
+              ''|*Error*) echo "FAIL: screenshot dimensions unavailable for $phase"; exit 1 ;;
+            esac
+            wait "$child"
+            child=
+            echo "PASS: synthetic phase $phase window captured at $dimensions pixels. Manual visual inspection still required."
+          done
+          CEDAR_WINDOW_FIXTURE
+          bash "$work/window-fixture.sh" "$work/cedarnotes/CedarNotes.app/Contents/MacOS/CedarNotes" "$RUNNER_TEMP/cedarnotes-startup-visual-pngs"
+      - name: Retain only synthetic startup screenshots for inspection
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: window-test-startup-synthetic-screenshots
+          path: ${{ runner.temp }}/cedarnotes-startup-visual-pngs/startup-*.png
+          if-no-files-found: error
+          retention-days: 3
+      - name: Remove throwaway build and images
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          rm -rf -- "$RUNNER_TEMP/cedar-startup-visual-build" "$RUNNER_TEMP/cedarnotes-startup-visual-pngs"
