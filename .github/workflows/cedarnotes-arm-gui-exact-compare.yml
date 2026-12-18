@@ -1,4 +1,4 @@
-name: CedarNotes retained exact ARM recovery GUI rehearsal
+name: CedarNotes lost-code and read-only recording readiness GUI QA
 on:
   workflow_dispatch:
 permissions:
@@ -17,8 +17,8 @@ jobs:
       - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          run-id: '50209118795'
-          artifact-ids: '17188685438'
+          run-id: '50211175428'
+          artifact-ids: '17188629523'
           merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cedar-recovery-qa-zip
@@ -26,7 +26,7 @@ jobs:
         shell: bash
         env:
           SCENARIO: ${{ matrix.scenario }}
-          PIN: 'ba06c4d671394a6241314774ffceae2f8650fa2ab7cb113dfb9c0023a5d7ec3f'
+          PIN: '00467d4d43b9f6b8af0524ada8e1c98f640ce02e64979126b5b1894447ab90af'
         run: |
           set -euo pipefail
           umask 077
@@ -38,7 +38,7 @@ jobs:
           if /usr/bin/pgrep -x CedarNotes; then echo 'FAIL: unexpected prior CedarNotes process'; exit 1; fi
           w="$RUNNER_TEMP/cedar-in-app-gui"
           mkdir -m 700 -p "$w/candidate" "$w/installed" "$w/visuals"
-          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY.zip"
+          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
           test -f "$file" && test ! -L "$file"
           test "$(find "$RUNNER_TEMP/cedar-recovery-qa-zip" -type f | wc -l | tr -d ' ')" = 1
           [[ "$PIN" =~ ^[a-f0-9]{64}$ ]]
@@ -54,7 +54,7 @@ jobs:
           }
           verify "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.4
-          printf '%s  %s\n' 8155a4952cd477a501a4f2d89f334f0b66c9a27b51d531187bf1e7ebfb5b3aaa "$app/$exe" | shasum -a 256 -c -
+          printf '%s  %s\n' 6b3dfe21ec15afaad0e7763acf3977f671819d35d26f14004ffc2ba04a4b0282 "$app/$exe" | shasum -a 256 -c -
           echo 'RECOVERY_GUI exact_retained_executable_hash_verified=true'
           if [ "$SCENARIO" = prepared ]; then
             ditto "$app" "$seed"
@@ -138,7 +138,10 @@ jobs:
           let manager = NSWorkspace.shared
           let keys = ["backup":("","Backup"), "begin":("libraryRecoveryBegin","Set up local recovery"),
                       "enable":("libraryRecoveryEnable","Enable local recovery"), "unlock":("libraryRecoveryUnlock","Unlock library"),
-                      "cancel":("","Cancel")]
+                      "cancel":("","Cancel"), "try-keychain":("libraryRecoveryTryKeychain","Try macOS Keychain instead"),
+                      "permissions-review":("","Review permissions"), "permissions-check":("","Check permissions"),
+                      "permissions-ready":("","Check recording readiness"), "permissions-ok":("","Permissions OK"),
+                      "permissions-done":("","Done")]
           let fields = ["confirm":("libraryRecoveryConfirm","Re-enter the saved CedarNotes code"),
                         "recovery-code":("libraryRecoveryCode","CedarNotes recovery code")]
           guard args.count >= 3, let pid = pid_t(args[2]), pid > 1, env["GITHUB_ACTIONS"] == "true",
@@ -168,6 +171,13 @@ jobs:
                   [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute].map { string(e,$0) }
               }.joined(separator:" ").lowercased()
               func emit(_ name: String, _ yes: Bool) { print("GUI \(name)=\(yes)") }
+              emit("permission_sheet_visible", safeText.contains("ready to record?") && safeText.contains("microphone") && safeText.contains("screen & system audio recording"))
+              emit("mic_working", safeText.contains("records your side of the call."))
+              emit("mic_authorized_but_device_unavailable", safeText.contains("allowed, but no microphone input is available"))
+              emit("screen_working", safeText.contains("hears the other people on the call."))
+              emit("screen_grant_not_visible", safeText.contains("made this grant available to cedarnotes"))
+              emit("screen_authorized_but_display_unavailable", safeText.contains("screencapturekit couldn’t find a shareable display"))
+              emit("try_keychain_present", unique(kAXButtonRole,"libraryRecoveryTryKeychain","Try macOS Keychain instead") != nil)
               emit("recovery_locked", unique(kAXButtonRole,"libraryRecoveryUnlock","Unlock library") != nil)
               emit("recovery_refused", safeText.contains("could not verify the code and encrypted library"))
               emit("recovery_enabled", safeText.contains("local recovery enabled") || safeText.contains("a local recovery copy exists"))
@@ -298,6 +308,27 @@ jobs:
               result=ax('click',name)
               return bool(result and result.returncode==0)
           
+          def permission_snapshot(stage):
+              opts=('permissions-review','permissions-ready','permissions-check','permissions-ok')
+              def report(n, flag):print('TCC_READONLY '+stage+'_'+n+'='+str(bool(flag)).lower(),flush=True)
+              try:
+                  pick=wait(lambda:next((p for p in opts if (a:=ax('clickable',p)) and a.returncode==0),None))
+                  opened=bool(pick and click(pick))
+                  report('app_permissions_panel_opened',opened)
+                  if not opened:return None
+                  visible=wait(lambda:observes('permission_sheet_visible'))
+                  report('exact_app_read_only_TCC_status_labels_visible',visible)
+                  names=('mic_working','mic_authorized_but_device_unavailable','screen_working','screen_grant_not_visible','screen_authorized_but_display_unavailable')
+                  result={k:observes(k) for k in names} if visible else None
+                  if result:
+                      for k,v in result.items():report(k,v)
+                  report('closed_permissions_panel_without_changes',click('permissions-done'))
+                  return result
+              except (OSError, subprocess.TimeoutExpired):
+                  report('observations_within_deadline',False)
+                  return None
+          
+          
           def read_code():
               result=ax('read-generated')
               if result and result.returncode==0 and re.fullmatch(rb'[A-Za-z0-9+/]{43}=',result.stdout):
@@ -353,6 +384,15 @@ jobs:
                   mark('explicit_enable_button_pressed',click('enable'))
                   mark('recovery_copy_saved_by_actual_UI',wait(lambda:copy.is_file() and observes('recovery_enabled'),20))
                   mark('seed_build_quit_gracefully',stop())
+                  stable_copy_and_media=[hashfile(p) for p in (copy,audio)]
+                  launch()
+                  mark('same_signed_seed_locked_with_explicit_original_keychain_choice',wait(lambda:observes('try_keychain_present')))
+                  mark('lost_code_no_automatic_legacy_key_lookup_before_user_action','library key: lookup entered' not in current_log())
+                  mark('lost_code_user_chose_original_keychain_without_code',click('try-keychain'))
+                  mark('lost_code_existing_authorized_key_opened_only_the_original_library',wait(lambda:'library key: lookup returned status 0' in current_log() and 'Library recovery: unlocked' in current_log() and observes('library_fixture_notes'),22))
+                  mark('lost_code_success_read_did_not_add_or_replace_key_or_copy','library key: add entered' not in current_log() and stable_copy_and_media==[hashfile(p) for p in (copy,audio)])
+                  prior_tcc=permission_snapshot('before')
+                  mark('same_signed_seed_closed_after_lost_code_and_TCC_observation',stop())
                   before=[hashfile(p) for p in (db,copy,audio)]
                   replace()
                   launch()
@@ -371,7 +411,22 @@ jobs:
                   mark('media_marker_and_recovery_copy_retained',before[1:]==[hashfile(p) for p in (copy,audio)])
                   mark('stored_recording_preferences_retained',all(run(['/usr/bin/defaults','read','com.cedarnotes.app',k]).stdout.strip()==b'0' for k in ('autoDetect','askBeforeRecording')))
                   mark('ready_app_window_captured_without_test_code',shot('recovery-ready.png'))
+                  candidate_tcc=permission_snapshot('after')
+                  both_tcc=prior_tcc is not None and candidate_tcc is not None
+                  print('TCC_READONLY before_and_after_app_specific_checks_observed='+str(both_tcc).lower(),flush=True)
+                  if both_tcc:print('TCC_READONLY observed_readiness_statuses_match='+str(prior_tcc==candidate_tcc).lower(),flush=True)
+                  print('TCC_READONLY real_recording_and_permission_changes_exercised=false',flush=True)
                   mark('exact_candidate_quit_gracefully',stop())
+                  after_first_success=[hashfile(p) for p in (db,copy,audio)]
+                  launch()
+                  mark('changed_signed_candidate_safely_locked_before_explicit_lost_code_attempt',wait(lambda:observes('try_keychain_present')) and 'library key: lookup entered' not in current_log())
+                  mark('changed_candidate_tried_original_only_from_explicit_user_action',click('try-keychain'))
+                  mark('changed_candidate_entered_existing_key_read',wait(lambda:'library key: lookup entered' in current_log()))
+                  time.sleep(6)
+                  logs=current_log()
+                  mark('changed_hash_no_OS_credential_no_new_key_no_library_open','library key: add entered' not in logs and 'Database init: open ok' not in logs)
+                  mark('changed_hash_failed_or_pending_read_preserved_original_files',after_first_success==[hashfile(p) for p in (db,copy,audio)])
+                  mark('changed_hash_pending_or_failed_app_stopped_without_system_dialog_actions',stop(force=True))
               elif mode=='unprepared':
                   mark('exact_old_fixture_has_no_recovery_copy',not copy.exists())
                   before=[hashfile(p) for p in (db,audio)]
@@ -396,7 +451,7 @@ jobs:
         if: ${{ matrix.scenario == 'prepared' && steps.rehearsal.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: window-test-recovery-locked-ready-synthetic
+          name: window-test-lost-code-locked-ready-synthetic
           path: |
             ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-locked.png
             ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-ready.png
