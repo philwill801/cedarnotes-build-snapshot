@@ -1,0 +1,263 @@
+name: CedarNotes v1.1.5 exact app audio import QA
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/qa-v115-exact-app-audio.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: cedar-v115-exact-app-audio
+  cancel-in-progress: false
+jobs:
+  exact-arm-app-audio:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 9
+    steps:
+      - name: Retrieve exact existing QA artifact, no rebuild
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: '17195806489'
+          github-token: ${{ github.token }}
+          repository: philwill801/cedarnotes-build-snapshot
+          run-id: '50226376608'
+          path: ${{ runner.temp }}/cedar-audio-qa-zip
+      - name: exercise only the file panel and synthetic import in the verified app
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          test "$(id -u)" = "$(stat -f %u /dev/console)"
+          test ! -e "$HOME/Library/Application Support/CedarNotes"
+          w="$RUNNER_TEMP/cedar-audio-qa"
+          mkdir -m 700 "$w"
+          archive="$RUNNER_TEMP/cedar-audio-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip"
+          test -f "$archive" && test ! -L "$archive"
+          printf '%s  %s\n' ea06a5353b892c89ee9f1834db8942f0c5cbb49faec906e2679e3d509f4c3fcc "$archive" | shasum -a 256 -c -
+          ditto -x -k "$archive" "$w"
+          app="$w/CedarNotes.app"
+          bin="$app/Contents/MacOS/CedarNotes"
+          codesign --verify --deep --strict "$app"
+          codesign -d -r- "$app" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.5
+          printf '%s  %s\n' 759e7a99e02807fa87066667d93c25d477e69bc638b8ee37715ce3f7e0e62a0e "$bin" | shasum -a 256 -c -
+          defaults write com.cedarnotes.app autoDetect -bool false
+          defaults write com.cedarnotes.app cedarnotes.entities.v2 -bool true
+          cat > "$w/gui-probe.swift" <<'SWIFT_QA'
+          import AppKit
+          import ApplicationServices
+          import CoreGraphics
+          import Foundation
+
+          let args = CommandLine.arguments
+          let env = ProcessInfo.processInfo.environment
+          let allowed = Set(["import-audio", "panel", "goto", "fill-folder", "select-wave", "open-file", "observe", "expand-recording", "play-recording", "window-id", "quit"])
+          guard args.count == 3, allowed.contains(args[1]), let pid = pid_t(args[2]), pid > 1,
+                env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted", AXIsProcessTrusted(),
+                let tmp = env["RUNNER_TEMP"], let process = NSRunningApplication(processIdentifier: pid),
+                let bundle = process.bundleURL,
+                bundle.resolvingSymlinksInPath().path == URL(fileURLWithPath: tmp).resolvingSymlinksInPath().path + "/cedar-audio-qa/CedarNotes.app" else { exit(2) }
+          let app = AXUIElementCreateApplication(pid)
+          AXUIElementSetMessagingTimeout(app, 0.45)
+          func v(_ e: AXUIElement,_ k: String) -> CFTypeRef? {
+              var x: CFTypeRef?; return AXUIElementCopyAttributeValue(e,k as CFString,&x) == .success ? x : nil
+          }
+          func s(_ e: AXUIElement,_ k: String) -> String { v(e,k) as? String ?? "" }
+          func role(_ e: AXUIElement) -> String { s(e,kAXRoleAttribute) }
+          func strings(_ e: AXUIElement) -> [String] { [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,kAXIdentifierAttribute,kAXHelpAttribute].map { s(e,$0) } }
+          func all(_ e: AXUIElement) -> [AXUIElement] {
+              var queue=[e],out:[AXUIElement]=[]
+              while !queue.isEmpty && out.count < 1000 {
+                  let n=queue.removeFirst();out.append(n)
+                  if let children=v(n,kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf:children.prefix(65)) }
+              }
+              return out
+          }
+          func post(_ code: CGKeyCode, _ flags: CGEventFlags = []) -> Bool {
+              guard let d=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:true),let u=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:false) else { return false }
+              d.flags=flags;u.flags=flags;d.postToPid(pid);u.postToPid(pid);return true
+          }
+          let windows=v(app,kAXWindowsAttribute) as? [AXUIElement] ?? []
+          let tree=windows.flatMap(all)
+          let main=windows.filter { s($0,kAXTitleAttribute) == "CedarNotes" }
+          let appTree=main.flatMap(all)
+          let panelVisible=tree.contains { strings($0).contains { $0.lowercased().contains("choose an audio file") } }
+          func usable(_ n: AXUIElement) -> Bool { (v(n,kAXEnabledAttribute) as? NSNumber)?.boolValue != false }
+          func button(_ nodes: [AXUIElement], by label: String) -> AXUIElement? {
+              let n=nodes.filter { role($0)==kAXButtonRole && strings($0).contains(label) && usable($0) }
+              return n.count == 1 ? n[0] : nil
+          }
+          func emit(_ key: String,_ value: Bool) { print("AUDIO_GUI \(key)=\(value)") }
+
+          switch args[1] {
+          case "quit": exit(process.terminate() ? 0 : 3)
+          case "import-audio":
+              guard main.count == 1, let pick=button(appTree,by:"Import audio") else { exit(4) }
+              _ = AXUIElementPerformAction(pick,kAXPressAction as CFString)
+          case "panel": exit(panelVisible ? 0 : 4)
+          case "goto":
+              guard panelVisible else { exit(4) }
+              _ = process.activate(options:[.activateIgnoringOtherApps])
+              guard post(5,[.maskCommand,.maskShift]) else { exit(5) }
+          case "fill-folder":
+              guard let focused=v(app,kAXFocusedUIElementAttribute), CFGetTypeID(focused)==AXUIElementGetTypeID() else { exit(4) }
+              let field=focused as! AXUIElement
+              guard role(field)==kAXTextFieldRole || role(field)=="AXComboBox", s(field,kAXSubroleAttribute) != "AXSecureTextField",
+                    tree.contains(where:{ strings($0).contains(where:{ $0.localizedCaseInsensitiveContains("go to folder") }) })
+                    || strings(field).contains(where:{ $0.localizedCaseInsensitiveContains("go to folder") }) else { exit(4) }
+              let folder=URL(fileURLWithPath:tmp).appendingPathComponent("cedar-audio-qa/input",isDirectory:true).resolvingSymlinksInPath().path
+              guard FileManager.default.fileExists(atPath:folder+"/CedarNotes QA Wave.wav"),post(0,[.maskCommand]) else { exit(5) }
+              let chars=Array(folder.utf16)
+              guard let d=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),let u=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { exit(5) }
+              d.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars);u.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+              d.postToPid(pid);u.postToPid(pid);Thread.sleep(forTimeInterval:0.45)
+              guard post(36) else { exit(5) }
+          case "select-wave":
+              guard panelVisible else { exit(4) }
+              let file=tree.filter { strings($0).contains("CedarNotes QA Wave.wav") }
+              guard let row=file.first(where:{ role($0)==kAXRowRole || role($0)==kAXCellRole }) ?? file.first else { exit(4) }
+              var n=row
+              for _ in 0..<3 {
+                  if AXUIElementSetAttributeValue(n,kAXSelectedAttribute as CFString,kCFBooleanTrue) == .success { exit(0) }
+                  if AXUIElementPerformAction(n,kAXPressAction as CFString) == .success { exit(0) }
+                  guard let parent=v(n,kAXParentAttribute),CFGetTypeID(parent)==AXUIElementGetTypeID() else { break }
+                  n=parent as! AXUIElement
+              }
+              exit(5)
+          case "open-file":
+              guard panelVisible, tree.contains(where:{ strings($0).contains("CedarNotes QA Wave.wav") }),let open=button(tree,by:"Open") else { exit(4) }
+              _ = AXUIElementPerformAction(open,kAXPressAction as CFString)
+          case "observe":
+              let ui = appTree.filter { role($0)==kAXStaticTextRole }.flatMap(strings).joined(separator:" ").lowercased()
+              let quote = appTree.first { role($0)==kAXButtonRole && strings($0).contains { $0.hasPrefix("Play audio from ") } && usable($0) }
+              emit("fixture_note_visible",ui.contains("cedarnotes qa wave"))
+              emit("encrypted_import_done",ui.contains("imported audio saved on this mac"))
+              emit("quote_button_visible",quote != nil)
+              emit("quote_player_started",ui.contains("playing quote audio"))
+              emit("quote_player_refused",ui.contains("audio could not be played") || ui.contains("couldn't verify the saved audio"))
+              emit("recording_present",appTree.contains { strings($0).contains("Recording (kept encrypted on this Mac)") })
+              emit("play_recording_control",button(appTree,by:"Play") != nil)
+              emit("stop_recording_playback_control",button(appTree,by:"Stop") != nil)
+          case "expand-recording":
+              let recording = appTree.filter { strings($0).contains("Recording (kept encrypted on this Mac)") && (role($0)==kAXDisclosureTriangleRole || role($0)==kAXButtonRole) }
+              guard recording.count==1 else { exit(4) }
+              guard AXUIElementPerformAction(recording[0], kAXPressAction as CFString) == .success else { exit(5) }
+          case "play-recording":
+              guard let play=button(appTree,by:"Play") else { exit(4) }
+              guard AXUIElementPerformAction(play,kAXPressAction as CFString) == .success else { exit(5) }
+          case "window-id":
+              let k=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+              let own=k.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value==pid && ($0[kCGWindowLayer as String] as? NSNumber)?.intValue==0 && (($0[kCGWindowName as String] as? String)=="CedarNotes" || (($0[kCGWindowBounds as String] as? [String:NSNumber])?["Width"]?.doubleValue ?? 0) >= 650) }
+              guard own.count==1, let id=own[0][kCGWindowNumber as String] as? NSNumber else {exit(5)}
+              print(id.uint32Value)
+          default: exit(2)
+          }
+          SWIFT_QA
+          xcrun swiftc -swift-version 5 "$w/gui-probe.swift" -framework AppKit -framework ApplicationServices -framework CoreGraphics -o "$w/gui-probe"
+          cat > "$w/driver.py" <<'PY_QA'
+          import hashlib, os, pathlib, re, signal, subprocess, time, wave, math, struct
+
+          w=pathlib.Path(os.environ['RUNNER_TEMP']).resolve()/'cedar-audio-qa'
+          app=w/'CedarNotes.app'
+          exe=app/'Contents/MacOS/CedarNotes'
+          fixture=w/'library'
+          source=w/'input'/'CedarNotes QA Wave.wav'
+          pid=None
+
+          def run(*argv,timeout=5):
+              return subprocess.run([str(x) for x in argv],capture_output=True,timeout=timeout)
+
+          def mark(label,ok):
+              print('AUDIO_APP_GUI '+label+'='+str(bool(ok)).lower(),flush=True)
+              if not ok: raise SystemExit(1)
+
+          def until(fn,seconds):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  try:
+                      v=fn()
+                      if v: return v
+                  except (OSError, subprocess.TimeoutExpired): pass
+                  time.sleep(.35)
+              return None
+
+          def exact_pid():
+              r=run('/usr/bin/pgrep','-x','CedarNotes')
+              pids=[int(i) for i in r.stdout.split() if i.isdigit()]
+              if len(pids)!=1:return None
+              p=pids[0]
+              r=run('/usr/sbin/lsof','-a','-p',p,'-d','txt','-Fn')
+              if ('n'+str(exe)).encode() in r.stdout.splitlines():return p
+              cmd=run('/bin/ps','-p',p,'-o','comm=').stdout.decode().strip()
+              return p if cmd and pathlib.Path(cmd).resolve()==exe else None
+
+          def ax(mode,valid=lambda r:r.returncode==0):
+              if not pid or pid!=exact_pid():return False
+              return valid(run(w/'gui-probe',mode,pid,timeout=9))
+
+          def observe(name):
+              return ax('observe',lambda r:r.returncode==0 and ('AUDIO_GUI '+name+'=true').encode() in r.stdout.splitlines())
+
+          def stored_audio():
+              candidates=list((fixture/'audio').glob('*'))
+              if len(candidates)!=1:return False
+              p=candidates[0]
+              return (p.is_file() and not p.is_symlink() and bool(re.fullmatch(r'meeting-[0-9]+\.wav\.enc',p.name)) and
+                      p.stat().st_size in range(247000,265000) and p.read_bytes()[:4]!=b'RIFF' and p.stat().st_mode & 0o077 == 0)
+
+          source.parent.mkdir(mode=0o700)
+          fixture.mkdir(mode=0o700)
+          with wave.open(str(source),'wb') as f:
+              f.setparams((2,2,48000,0,'NONE','not compressed'))
+              f.writeframes(b''.join(struct.pack('<hh',int(10000*math.sin(i*2*math.pi*440/48000)),int(8500*math.sin(i*2*math.pi*560/48000))) for i in range(384000)))
+          original=hashlib.sha256(source.read_bytes()).hexdigest()
+          try:
+              mark('no_prior_app_process',run('/usr/bin/pgrep','-x','CedarNotes').returncode==1)
+              mark('exact_app_launch_requested',run('/usr/bin/open','-n','-a',app,'--env','CEDARNOTES_DB_DIR='+str(fixture)).returncode==0)
+              pid=until(exact_pid,10)
+              mark('exact_app_process_identified',pid)
+              mark('isolated_library_ready',until(lambda:(fixture/'cedarnotes.sqlite').is_file(),12))
+              mark('import_action_from_app_selected',until(lambda:ax('import-audio'),10))
+              mark('native_audio_import_panel_visible',until(lambda:ax('panel'),10))
+              mark('navigate_to_synthetic_folder',ax('goto'))
+              mark('synthetic_folder_requested',until(lambda:ax('fill-folder'),7))
+              mark('synthetic_audio_selected',until(lambda:ax('select-wave'),9))
+              mark('synthetic_audio_open_confirmed',until(lambda:ax('open-file'),7))
+              mark('one_private_ciphertext_chunk_written',until(stored_audio,18))
+              mark('imported_note_visible',until(lambda:observe('fixture_note_visible'),16))
+              mark('import_did_not_change_original',hashlib.sha256(source.read_bytes()).hexdigest()==original)
+              done=until(lambda:observe('encrypted_import_done'),25)
+              print('AUDIO_APP_GUI import_end_status_observed='+str(bool(done)).lower(),flush=True)
+              controls=until(lambda:observe('recording_present'),7)
+              if controls:
+                  opened=observe('play_recording_control') or ax('expand-recording')
+                  if opened and until(lambda:observe('play_recording_control'),4) and ax('play-recording'):
+                      playing=until(lambda:observe('stop_recording_playback_control'),3)
+                  else: playing=False
+              else: playing=False
+              print('AUDIO_APP_GUI full_recording_stop_label_observed='+str(bool(playing)).lower(),flush=True)
+              if observe('fixture_note_visible'):
+                  selected=run(w/'gui-probe','window-id',pid)
+                  if selected.returncode==0 and selected.stdout.strip().isdigit():
+                      out=w/'gui-proof.png'
+                      r=run('/usr/sbin/screencapture','-x','-o','-l',int(selected.stdout),out)
+                      print('AUDIO_APP_GUI synthetic_note_window_capture='+str(bool(r.returncode==0 and out.is_file() and out.stat().st_size>2048)).lower(),flush=True)
+          finally:
+              if pid and pid==exact_pid():
+                  ax('quit')
+                  if not until(lambda:exact_pid()!=pid,7) and pid==exact_pid():os.kill(pid,signal.SIGTERM)
+          PY_QA
+          python3 "$w/driver.py"
+      - name: Retain only the synthetic note window
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cedar-exact-v115-imported-tone-note-window
+          path: ${{ runner.temp }}/cedar-audio-qa/gui-proof.png
+          if-no-files-found: ignore
+          retention-days: 3
+          compression-level: 0
