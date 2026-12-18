@@ -1,4 +1,4 @@
-name: CedarNotes lost-code and read-only recording readiness GUI QA
+name: CedarNotes universal exact Check for Updates and recoverability GUI QA
 on:
   workflow_dispatch:
 permissions:
@@ -17,8 +17,8 @@ jobs:
       - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          run-id: '50211175428'
-          artifact-ids: '17188629523'
+          run-id: '50213949241'
+          artifact-ids: '17189737956'
           merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cedar-recovery-qa-zip
@@ -26,7 +26,7 @@ jobs:
         shell: bash
         env:
           SCENARIO: ${{ matrix.scenario }}
-          PIN: '00467d4d43b9f6b8af0524ada8e1c98f640ce02e64979126b5b1894447ab90af'
+          PIN: '84074e5ae864ec0e59c16f6a15d79ccdff78f0e7f44a959d21433bbd350a5aac'
         run: |
           set -euo pipefail
           umask 077
@@ -38,7 +38,7 @@ jobs:
           if /usr/bin/pgrep -x CedarNotes; then echo 'FAIL: unexpected prior CedarNotes process'; exit 1; fi
           w="$RUNNER_TEMP/cedar-in-app-gui"
           mkdir -m 700 -p "$w/candidate" "$w/installed" "$w/visuals"
-          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
+          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY.zip"
           test -f "$file" && test ! -L "$file"
           test "$(find "$RUNNER_TEMP/cedar-recovery-qa-zip" -type f | wc -l | tr -d ' ')" = 1
           [[ "$PIN" =~ ^[a-f0-9]{64}$ ]]
@@ -48,13 +48,16 @@ jobs:
           seed="$w/installed/CedarNotes.app"
           exe=Contents/MacOS/CedarNotes
           verify() {
-            test "$(lipo -archs "$1/$exe")" = arm64
+            local architectures
+            architectures="$(lipo -archs "$1/$exe")"
+            [[ " $architectures " == *" arm64 "* ]]
+            if [ "$1" = "$app" ]; then [[ " $architectures " == *" x86_64 "* ]]; fi
             codesign --verify --deep --strict "$1"
             codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           }
           verify "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.4
-          printf '%s  %s\n' 6b3dfe21ec15afaad0e7763acf3977f671819d35d26f14004ffc2ba04a4b0282 "$app/$exe" | shasum -a 256 -c -
+          printf '%s  %s\n' 7943028d03d241395c2604ddc2272a8f9cafc9d9a75cc1ad34678d9e3bc26699 "$app/$exe" | shasum -a 256 -c -
           echo 'RECOVERY_GUI exact_retained_executable_hash_verified=true'
           if [ "$SCENARIO" = prepared ]; then
             ditto "$app" "$seed"
@@ -141,7 +144,7 @@ jobs:
                       "cancel":("","Cancel"), "try-keychain":("libraryRecoveryTryKeychain","Try macOS Keychain instead"),
                       "permissions-review":("","Review permissions"), "permissions-check":("","Check permissions"),
                       "permissions-ready":("","Check recording readiness"), "permissions-ok":("","Permissions OK"),
-                      "permissions-done":("","Done")]
+                      "permissions-done":("","Done"), "check-updates":("","Check for Updates")]
           let fields = ["confirm":("libraryRecoveryConfirm","Re-enter the saved CedarNotes code"),
                         "recovery-code":("libraryRecoveryCode","CedarNotes recovery code")]
           guard args.count >= 3, let pid = pid_t(args[2]), pid > 1, env["GITHUB_ACTIONS"] == "true",
@@ -183,7 +186,12 @@ jobs:
               emit("recovery_enabled", safeText.contains("local recovery enabled") || safeText.contains("a local recovery copy exists"))
               emit("setup_available", unique(kAXButtonRole,"libraryRecoveryBegin","Set up local recovery") != nil)
               emit("library_fixture_notes", safeText.contains("investor call with alpine ventures") && safeText.contains("team sync"))
-              emit("startup_waiting",safeText.contains("still waiting for the library") || safeText.contains("could not open your library"))
+              emit("startup_waiting",safeText.contains("still waiting for the existing library key") || safeText.contains("could not open your existing library"))
+              emit("macos_only_keychain_guidance",safeText.contains("review it there, not in cedarnotes") || safeText.contains("do not reset keychain or delete your library"))
+              emit("previous_app_shown_in_failed_startup",unique(kAXButtonRole,"showPreviousCedarNotesApp","Show Previous App") != nil)
+              emit("current_feed_concluded_no_newer_build",safeText.contains("up to date"))
+              emit("checking_feed_active",safeText.contains("checking for updates"))
+              emit("feed_could_not_be_verified",safeText.contains("could not check github") || safeText.contains("could not check for updates") || safeText.contains("did not return a regular cedarNotes release".lowercased()))
               emit("capture_control_present",unique(kAXButtonRole,"","Record speakerphone") != nil)
           case "click", "clickable":
               guard args.count == 4, let pick = keys[args[3]], let node = unique(kAXButtonRole,pick.0,pick.1),
@@ -411,6 +419,11 @@ jobs:
                   mark('media_marker_and_recovery_copy_retained',before[1:]==[hashfile(p) for p in (copy,audio)])
                   mark('stored_recording_preferences_retained',all(run(['/usr/bin/defaults','read','com.cedarnotes.app',k]).stdout.strip()==b'0' for k in ('autoDetect','askBeforeRecording')))
                   mark('ready_app_window_captured_without_test_code',shot('recovery-ready.png'))
+                  mark('restored_actual_GUI_Check_for_Updates_button_pressed',click('check-updates'))
+                  feed=wait(lambda:observes('current_feed_concluded_no_newer_build') or observes('feed_could_not_be_verified'),25)
+                  mark('actual_GUI_check_returned_a_conclusive_safe_status',feed)
+                  print('UPDATE_REHEARSAL live_official_feed_check_succeeded_and_found_no_newer_build='+str(observes('current_feed_concluded_no_newer_build')).lower(),flush=True)
+          
                   candidate_tcc=permission_snapshot('after')
                   both_tcc=prior_tcc is not None and candidate_tcc is not None
                   print('TCC_READONLY before_and_after_app_specific_checks_observed='+str(both_tcc).lower(),flush=True)
@@ -433,11 +446,36 @@ jobs:
                   replace()
                   launch()
                   mark('legacy_existing_key_lookup_started',wait(lambda:'library key: lookup entered' in current_log(),16))
-                  mark('actual_startup_UI_stayed_in_waiting_or_unavailable_state',wait(lambda:observes('startup_waiting'),40))
+                  mark('actual_startup_UI_stayed_in_waiting_or_unavailable_state',wait(lambda:observes('startup_waiting'),25))
+                  mark('actual_UI_explains_normal_OS_Keychain_and_no_reset',wait(lambda:observes('macos_only_keychain_guidance')))
                   logs=current_log()
                   mark('no_database_open_key_add_or_recovery_copy','Database init: open ok' not in logs and 'library key: add entered' not in logs and not copy.exists())
                   mark('no_library_or_capture_controls_visible_in_failed_startup',not observes('library_fixture_notes') and not observes('capture_control_present'))
                   mark('unprepared_original_database_and_media_bytes_unchanged',before==[hashfile(p) for p in (db,audio)])
+                  mark('normal_candidate_stopped_without_system_dialog_actions',stop(force=True))
+                  installed.rename(w/'candidate-unprepared-test.app')
+                  old.rename(installed)
+                  # Exercise the app's new production swap helper, not the legacy v1.1.3 helper.
+                  zip=w.parent/'cedar-recovery-qa-zip'/'cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY.zip'
+                  processor=w/'candidate'/'CedarNotes.app'/rel
+                  result=run([processor,'--updater-install-test',zip,installed],timeout=65)
+                  mark('new_updater_helper_executed_from_exact_candidate',result.returncode==0 and
+                       b'PASS: signed previous app remains available before library health is known' in result.stdout)
+                  kept=pathlib.Path(str(installed)+'.cedarnotes-rollback')/'CedarNotes.app'
+                  mark('new_updater_retained_the_exact_old_executable_and_preserved_exact_new_bytes',
+                       hashfile(kept/rel)==(w/'seed-binary-sha').read_text().strip() and hashfile(binary)==hashfile(exact))
+                  launch()
+                  mark('new_updater_retained_old_app_when_new_library_failed_to_open',wait(lambda:observes('startup_waiting') and observes('previous_app_shown_in_failed_startup'),28) and kept.is_dir())
+                  logs=current_log()
+                  mark('attempted_update_never_generated_replacement_key_or_changed_data','library key: add entered' not in logs and 'Database init: open ok' not in logs and before==[hashfile(p) for p in (db,audio)])
+                  mark('new_updater_candidate_stopped_safely',stop(force=True))
+                  installed.rename(w/'candidate-after-safe-update.app')
+                  kept.rename(installed)
+                  kept.parent.rmdir()
+                  launch()
+                  mark('actual_old_app_reopened_original_library_from_safe_helper_backup',wait(lambda:'Database init: open ok' in current_log() and observes('library_fixture_notes'),25))
+                  mark('actual_old_app_audio_marker_still_unchanged',hashfile(audio)==before[1])
+                  mark('actual_old_app_quit_after_real_rollback',stop())
               else:raise SystemExit(2)
           finally:
               if pexact(): stop(force=True)
@@ -451,7 +489,7 @@ jobs:
         if: ${{ matrix.scenario == 'prepared' && steps.rehearsal.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: window-test-lost-code-locked-ready-synthetic
+          name: window-test-universal-update-locked-ready-synthetic
           path: |
             ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-locked.png
             ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-ready.png
