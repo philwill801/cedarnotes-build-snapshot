@@ -1,0 +1,101 @@
+name: CedarNotes anonymous attribution anchor probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cedar-anonymous-attribution-anchor-probe
+  cancel-in-progress: false
+jobs:
+  anchor-fixtures:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Compile isolated Swift prototype against shipped conservative attribution policy
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone -q --depth 1 --branch v1.1.4 https://github.com/philwill801/cedarnotes.git candidate
+          cd candidate
+          test "$(git rev-parse HEAD)" = 797b8bf8ef90ba8f8b8387d0f0d85f9c2c54744b
+          w=Sources/CedarNotes/Features/PhoneCall/PhoneSpeakerPolicy.swift
+          printf '%s  %s\n' '1c32a23e947e8500a86b886c0bb4f63fcf6d0433872e384107e62303afe67728' "$w" | sha256sum -c --strict
+          base64 --decode > "$RUNNER_TEMP/AnonymousAnchorPolicy.swift" <<'PROTOTYPE_B64'
+          aW1wb3J0IEZvdW5kYXRpb24KCi8vLyBSZWFkLW9ubHkgcHJvdG90eXBlOiBtYXRjaCAqZXhpc3RpbmcqIHJlbW90ZSByb3dzIHRv
+          IHVuaXF1ZWx5IG1hdGNoaW5nIHRleHQKLy8vIGZyb20gYW4gb2ZmbGluZSBwYXNzIG92ZXIgdGhlIHNhbWUgYXV0aGVudGljYXRl
+          ZCBzeXN0ZW0tYXVkaW8gc3RyZWFtLiBPbmx5Ci8vLyB0aGUgb2ZmbGluZSBwYXNzIHN1cHBsaWVzIHRpbWVzdGFtcHMgb24gdGhh
+          dCBzdHJlYW0ncyBjbG9jay4gTmV2ZXIgaW5mZXIKLy8vIGlkZW50aXR5IGZyb20gYSBsaXZlIGNhbGxiYWNrIHRpbWVzdGFtcCwg
+          d2hpY2ggbWF5IGJlIGFuIGFycml2YWwgdGltZS4KZW51bSBBbm9ueW1vdXNBbmNob3JQb2xpY3kgewogICAgc3RydWN0IExpdmVS
+          b3cgewogICAgICAgIGxldCBpZDogSW50NjQKICAgICAgICBsZXQgdGV4dDogU3RyaW5nCiAgICAgICAgbGV0IGlzVW5sYWJlbGVk
+          UmVtb3RlOiBCb29sCiAgICB9CiAgICBzdHJ1Y3QgT2ZmbGluZVJvdyB7CiAgICAgICAgbGV0IHRleHQ6IFN0cmluZwogICAgICAg
+          IGxldCBzdGFydDogVGltZUludGVydmFsCiAgICAgICAgbGV0IGVuZDogVGltZUludGVydmFsPwogICAgfQoKICAgIC8vLyBEaWFn
+          bm9zdGljcy9wcm9wb3NhbHMgb25seS4gQSBjYWxsZXIgd291bGQgc3RpbGwgbmVlZCB0byB2ZXJpZnkgdGhlIHNvdXJjZQogICAg
+          Ly8vIHRyYWNrLCByb3cncyBjdXJyZW50IGxhYmVsLCBhbmQgb3JpZ2luYWwgdGV4dCBiZWZvcmUgY29tbWl0dGluZyBhbiB1cGRh
+          dGUuCiAgICBzdGF0aWMgZnVuYyBwcm9wb3NhbHMobGl2ZTogW0xpdmVSb3ddLCBvZmZsaW5lOiBbT2ZmbGluZVJvd10sIGR1cmF0
+          aW9uOiBUaW1lSW50ZXJ2YWwsCiAgICAgICAgICAgICAgICAgICAgICAgICAgYXR0cmlidXRpb246IFBob25lU3BlYWtlclBvbGlj
+          eSkgLT4gW0ludDY0OiBTdHJpbmddIHsKICAgICAgICBndWFyZCBkdXJhdGlvbi5pc0Zpbml0ZSwgZHVyYXRpb24gPiAwIGVsc2Ug
+          eyByZXR1cm4gWzpdIH0KICAgICAgICB2YXIgbGl2ZU9jY3VycmVuY2VzOiBbU3RyaW5nOiBJbnRdID0gWzpdCiAgICAgICAgdmFy
+          IGxpdmVJRHM6IFtJbnQ2NDogSW50XSA9IFs6XQogICAgICAgIHZhciBvZmZsaW5lT2NjdXJyZW5jZXM6IFtTdHJpbmc6IFtPZmZs
+          aW5lUm93XV0gPSBbOl0KICAgICAgICBmb3Igcm93IGluIGxpdmUgewogICAgICAgICAgICBsaXZlSURzW3Jvdy5pZCwgZGVmYXVs
+          dDogMF0gKz0gMQogICAgICAgICAgICBpZiBsZXQgdGV4dCA9IGFuY2hvcihyb3cudGV4dCkgeyBsaXZlT2NjdXJyZW5jZXNbdGV4
+          dCwgZGVmYXVsdDogMF0gKz0gMSB9CiAgICAgICAgfQogICAgICAgIGZvciByb3cgaW4gb2ZmbGluZSB7CiAgICAgICAgICAgIGlm
+          IGxldCB0ZXh0ID0gYW5jaG9yKHJvdy50ZXh0KSB7IG9mZmxpbmVPY2N1cnJlbmNlc1t0ZXh0LCBkZWZhdWx0OiBbXV0uYXBwZW5k
+          KHJvdykgfQogICAgICAgIH0KICAgICAgICB2YXIgbGFiZWxzOiBbSW50NjQ6IFN0cmluZ10gPSBbOl0KICAgICAgICBmb3Igcm93
+          IGluIGxpdmUgd2hlcmUgcm93LmlzVW5sYWJlbGVkUmVtb3RlICYmIHJvdy5pZCA+IDAgJiYgbGl2ZUlEc1tyb3cuaWRdID09IDEg
+          ewogICAgICAgICAgICBndWFyZCBsZXQgdGV4dCA9IGFuY2hvcihyb3cudGV4dCksIGxpdmVPY2N1cnJlbmNlc1t0ZXh0XSA9PSAx
+          LAogICAgICAgICAgICAgICAgICBsZXQgbWF0Y2hlcyA9IG9mZmxpbmVPY2N1cnJlbmNlc1t0ZXh0XSwgbWF0Y2hlcy5jb3VudCA9
+          PSAxLAogICAgICAgICAgICAgICAgICBsZXQgbWF0Y2ggPSBtYXRjaGVzLmZpcnN0LCBsZXQgZW5kID0gbWF0Y2guZW5kLCBtYXRj
+          aC5zdGFydC5pc0Zpbml0ZSwKICAgICAgICAgICAgICAgICAgZW5kLmlzRmluaXRlLCBtYXRjaC5zdGFydCA+PSAwLCBlbmQgPD0g
+          ZHVyYXRpb24sIGVuZCA+IG1hdGNoLnN0YXJ0IGVsc2UgeyBjb250aW51ZSB9CiAgICAgICAgICAgIGxldCByZXN1bHQgPSBhdHRy
+          aWJ1dGlvbi5sYWJlbChzdGFydDogbWF0Y2guc3RhcnQsIGVuZDogZW5kKQogICAgICAgICAgICBpZiByZXN1bHQgIT0gUGhvbmVT
+          cGVha2VyUG9saWN5LnVuYXNzaWduZWQgeyBsYWJlbHNbcm93LmlkXSA9IHJlc3VsdCB9CiAgICAgICAgfQogICAgICAgIHJldHVy
+          biBsYWJlbHMKICAgIH0KCiAgICBwcml2YXRlIHN0YXRpYyBmdW5jIGFuY2hvcihfIHRleHQ6IFN0cmluZykgLT4gU3RyaW5nPyB7
+          CiAgICAgICAgbGV0IHRva2VucyA9IHRleHQubG93ZXJjYXNlZCgpLnNwbGl0KHdoZXJlU2VwYXJhdG9yOiB7ICEkMC5pc0xldHRl
+          ciAmJiAhJDAuaXNOdW1iZXIgfSkKICAgICAgICBndWFyZCB0b2tlbnMuY291bnQgPj0gNCwgdG9rZW5zLnJlZHVjZSgwLCB7ICQw
+          ICsgJDEuY291bnQgfSkgPj0gMTggZWxzZSB7IHJldHVybiBuaWwgfQogICAgICAgIHJldHVybiB0b2tlbnMuam9pbmVkKHNlcGFy
+          YXRvcjogIiAiKQogICAgfQoKICAgIHN0YXRpYyBmdW5jIHRlc3RzKCkgLT4gWyhTdHJpbmcsIEJvb2wpXSB7CiAgICAgICAgbGV0
+          IGEgPSAiV2UgbWF0Y2hlZCB0aGUgZmlyc3Qgc2FtcGxlLiIKICAgICAgICBsZXQgYiA9ICJUaGUgc2Vjb25kIHNwZWFrZXIgY2hv
+          c2UgVGh1cnNkYXkuIgogICAgICAgIGxldCBjID0gIlRoaXMgcmVtYXJrIGNyb3NzZXMgdHdvIHNwZWFrZXJzLiIKICAgICAgICBs
+          ZXQgZCA9ICJQbGVhc2Ugc2VuZCB0aGUgcmV2aXNlZCBwcm9wb3NhbC4iCiAgICAgICAgbGV0IGUgPSAiU29tZW9uZSBhbHJlYWR5
+          IG5hbWVkIHRoaXMgc3BlYWtlci4iCiAgICAgICAgbGV0IHogPSAiQSBkdXBsaWNhdGUgcm93IGlkIGNhbm5vdCBhbmNob3IuIgog
+          ICAgICAgIGxldCBwb2xpY3kgPSBQaG9uZVNwZWFrZXJQb2xpY3kod2luZG93czogWy5pbml0KHN0YXJ0OiAwLCBlbmQ6IDQsIHNw
+          ZWFrZXI6IDkpLCAuaW5pdChzdGFydDogNCwgZW5kOiA5LCBzcGVha2VyOiAzKV0pCiAgICAgICAgZnVuYyBsaXZlKF8gaWQ6IElu
+          dDY0LCBfIHRleHQ6IFN0cmluZywgcmVtb3RlOiBCb29sID0gdHJ1ZSkgLT4gTGl2ZVJvdyB7IC5pbml0KGlkOiBpZCwgdGV4dDog
+          dGV4dCwgaXNVbmxhYmVsZWRSZW1vdGU6IHJlbW90ZSkgfQogICAgICAgIGZ1bmMgb2ZmbGluZShfIHRleHQ6IFN0cmluZywgXyBz
+          dGFydDogVGltZUludGVydmFsLCBfIGVuZDogVGltZUludGVydmFsPykgLT4gT2ZmbGluZVJvdyB7IC5pbml0KHRleHQ6IHRleHQs
+          IHN0YXJ0OiBzdGFydCwgZW5kOiBlbmQpIH0KICAgICAgICBsZXQgcmVzdWx0ID0gcHJvcG9zYWxzKGxpdmU6IFtsaXZlKDEsYSks
+          bGl2ZSgyLGIpLGxpdmUoMyxjKSxsaXZlKDQsZCksbGl2ZSg1LGUscmVtb3RlOiBmYWxzZSksbGl2ZSg2LHopLGxpdmUoOCwiVGhh
+          dCB3b3JrcyIpXSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIG9mZmxpbmU6IFtvZmZsaW5lKCJXRSBNQVRDSEVEIFRI
+          RSBGSVJTVCBTQU1QTEUiLDEsMiksb2ZmbGluZShiLDUsNiksb2ZmbGluZShjLDMuNSw0LjYpLG9mZmxpbmUoZCwxLDIpLG9mZmxp
+          bmUoZCw2LDcpLG9mZmxpbmUoZSwxLDIpLG9mZmxpbmUoeiwxLG5pbCksb2ZmbGluZSgiVGhhdCB3b3JrcyIsNSw2KV0sCiAgICAg
+          ICAgICAgICAgICAgICAgICAgICAgICAgICBkdXJhdGlvbjogOSwgYXR0cmlidXRpb246IHBvbGljeSkKICAgICAgICBsZXQgZHVw
+          bGljYXRlSUQgPSBwcm9wb3NhbHMobGl2ZTogW2xpdmUoMSxhKSxsaXZlKDEsYildLCBvZmZsaW5lOiBbb2ZmbGluZShhLDEsMiks
+          b2ZmbGluZShiLDUsNildLCBkdXJhdGlvbjogOSwgYXR0cmlidXRpb246IHBvbGljeSkKICAgICAgICBsZXQgZHVwbGljYXRlVGV4
+          dCA9IHByb3Bvc2FscyhsaXZlOiBbbGl2ZSgxLGEpLGxpdmUoMixhLHJlbW90ZTogZmFsc2UpXSwgb2ZmbGluZTogW29mZmxpbmUo
+          YSwxLDIpXSwgZHVyYXRpb246IDksIGF0dHJpYnV0aW9uOiBwb2xpY3kpCiAgICAgICAgbGV0IG91dHNpZGUgPSBwcm9wb3NhbHMo
+          bGl2ZTogW2xpdmUoMSxhKV0sIG9mZmxpbmU6IFtvZmZsaW5lKGEsOCwxMCldLCBkdXJhdGlvbjogOSwgYXR0cmlidXRpb246IHBv
+          bGljeSkKICAgICAgICByZXR1cm4gWwogICAgICAgICAgICAoImNhc2UgYW5kIHB1bmN0dWF0aW9uIG5vcm1hbGl6ZSwgYW5kIGEg
+          dW5pcXVlIHRydXN0ZWQgYW5jaG9yIGdldHMgYW4gYW5vbnltb3VzIGxhYmVsIiwgcmVzdWx0WzFdID09ICJTcGVha2VyIDEiKSwK
+          ICAgICAgICAgICAgKCJhIGRpZmZlcmVudCBzcGVha2VyIGdldHMgYSBkaXN0aW5jdCBsYWJlbCBvbiB0aGUgc2FtZSBhdWRpbyBj
+          bG9jayIsIHJlc3VsdFsyXSA9PSAiU3BlYWtlciAyIiksCiAgICAgICAgICAgICgib3ZlcmxhcHBpbmcgc3BlYWtlcnMgbmV2ZXIg
+          cmVjZWl2ZSBhbiBpbmZlcnJlZCBsYWJlbCIsIHJlc3VsdFszXSA9PSBuaWwpLAogICAgICAgICAgICAoImEgcGhyYXNlIHJlcGVh
+          dGVkIGluIHRoZSBvZmZsaW5lIHRyYW5zY3JpcHQgbmV2ZXIgcmVjZWl2ZXMgYSBsYWJlbCIsIHJlc3VsdFs0XSA9PSBuaWwpLAog
+          ICAgICAgICAgICAoImEgcHJldmlvdXNseSBsYWJlbGVkIG9yIGxvY2FsIHJvdyBpcyB1bnRvdWNoZWQiLCByZXN1bHRbNV0gPT0g
+          bmlsKSwKICAgICAgICAgICAgKCJhIG1pc3NpbmcgZW5kIHRpbWVzdGFtcCBjYW5ub3QganVzdGlmeSBhbiBhdHRyaWJ1dGlvbiIs
+          IHJlc3VsdFs2XSA9PSBuaWwpLAogICAgICAgICAgICAoInNob3J0IHBocmFzZXMgY2Fubm90IGFuY2hvciIsIHJlc3VsdFs4XSA9
+          PSBuaWwpLAogICAgICAgICAgICAoImR1cGxpY2F0ZSByb3cgSURzIGNhbm5vdCBhbmNob3IiLCBkdXBsaWNhdGVJRC5pc0VtcHR5
+          KSwKICAgICAgICAgICAgKCJpZGVudGljYWwgcGhyYXNlIGVsc2V3aGVyZSBpbiB0aGUgbGl2ZSB0cmFuc2NyaXB0IGJsb2NrcyBh
+          bWJpZ3VvdXMgYW5jaG9yIiwgZHVwbGljYXRlVGV4dC5pc0VtcHR5KSwKICAgICAgICAgICAgKCJpbnZhbGlkIG9yIG91dC1vZi10
+          cmFjayBhdWRpbyBzcGFucyBjYW5ub3QgYW5jaG9yIiwgb3V0c2lkZS5pc0VtcHR5KSwKICAgICAgICBdCiAgICB9Cn0K
+          PROTOTYPE_B64
+          printf '%s  %s\n' '804c06ebab2844df2325c890900379ad9170946022c3ddb2f1c7817e9b86f328' "$RUNNER_TEMP/AnonymousAnchorPolicy.swift" | sha256sum -c --strict
+          cat > "$RUNNER_TEMP/main.swift" <<'SWIFT'
+          import Foundation
+          let results = AnonymousAnchorPolicy.tests()
+          for (claim, passed) in results { print("\(passed ? "PASS" : "FAIL"): \(claim)") }
+          print("ANONYMOUS_ANCHOR checked=\(results.count)")
+          if results.count != 10 || results.contains(where: { !$0.1 }) { exit(1) }
+          SWIFT
+          swiftc -warnings-as-errors "$w" "$RUNNER_TEMP/AnonymousAnchorPolicy.swift" "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/anchor-check"
+          "$RUNNER_TEMP/anchor-check"
