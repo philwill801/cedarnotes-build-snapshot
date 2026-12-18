@@ -1,323 +1,231 @@
-name: CedarNotes synthetic Keychain access metadata comparison
+name: CedarNotes native synthetic encrypted recovery proof
 on:
   workflow_dispatch:
 permissions:
-  actions: read
   contents: read
 jobs:
   arm:
     if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
     runs-on: xcode-27
-    timeout-minutes: 12
+    timeout-minutes: 14
     steps:
-      - name: Download the exact previously retained QA ZIP
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      - name: Read pinned sanitized source only
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
-          run-id: '50108068127'
-          artifact-ids: '17141926259'
-          merge-multiple: true
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/cedarnotes-pinned-qa
-      - name: Verify exact inner ZIP and signed arm64 bundle
+          persist-credentials: false
+      - name: Compile and run the synthetic encrypted recovery proof
         shell: bash
-        env:
-          PINNED_INNER_SHA: 348068940b235087cbdf5c38a3c249d26c1d756d7a1fc7f9da6ec887910e9ac0
-          PINNED_ARTIFACT_ID: '17141926259'
         run: |
           set -euo pipefail
           umask 077
-          [[ "$PINNED_INNER_SHA" =~ ^[0-9a-f]{64}$ && "$PINNED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
           test "${GITHUB_ACTIONS:-}" = true
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(uname -m)" = arm64
-          sw_vers -productVersion
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          mkdir -m 700 "$work"
-          zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
-          test -f "$zip" && test ! -L "$zip"
-          test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
-          printf '%s  %s\n' "$PINNED_INNER_SHA" "$zip" | shasum -a 256 -c -
-          printf '%s\n' 'PASS: one pinned downloaded ZIP matches its expected inner SHA-256 before app execution.'
-          binary=Contents/MacOS/CedarNotes
-          mkdir "$work/extracted"
-          ditto -x -k "$zip" "$work/extracted"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
-          }
-          verify "$work/extracted/CedarNotes.app" 1.1.4
-          echo "PASS: exact, strictly signed arm64 candidate checks on this runner."
-      - name: Prove the actual ARM console and GUI default Keychain context without reading items
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          test "$(id -u)" = "$(stat -f %u /dev/console)"
-          launchctl print "gui/$(id -u)" >"$work/gui-domain.log" 2>&1
-          helper="$work/Context.app"
-          probe="$helper/Contents/MacOS/Context"
-          mkdir -p "$helper/Contents/MacOS"
-          cat > "$helper/Contents/Info.plist" <<'PLIST_CONTEXT'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-          <key>CFBundleIdentifier</key><string>org.cedarbench.qa.gui-arm-context</string>
-          <key>CFBundleExecutable</key><string>Context</string>
-          <key>CFBundlePackageType</key><string>APPL</string>
-          <key>CFBundleVersion</key><string>1</string>
-          </dict></plist>
-          PLIST_CONTEXT
-          cat > "$work/context.swift" <<'SWIFT_CONTEXT'
+          archive="$GITHUB_WORKSPACE/cedarnotes-reviewed-source.tar.gz"
+          printf '%s  %s\n' 67edf6fe50aeeca652f5611cf425f06fbbe8d0f354aa6b61ad18b7f9b456d6e5 "$archive" | shasum -a 256 -c -
+          work="$(mktemp -d "$RUNNER_TEMP/cedar-recovery-proof-XXXXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          tar -xzf "$archive" -C "$work"
+          pkg="$work/cedarnotes"
+          test -f "$pkg/Sources/CSQLCipher/sqlite3.c" && test ! -e "$pkg/config"
+          mkdir -m 700 "$pkg/Probe"
+          cat > "$pkg/Package.swift" <<'CEDAR_PROBE_PACKAGE'
+          // swift-tools-version:5.9
+          import PackageDescription
+
+          let package = Package(
+              name: "CedarRecoveryProof",
+              platforms: [
+                  .macOS(.v14)
+              ],
+              targets: [
+                  // Vendored SQLCipher 4.20.0 amalgamation (see Sources/CSQLCipher/VENDORED.md).
+                  // SQLCIPHER_CRYPTO_CC uses Apple's CommonCrypto, no third-party crypto.
+                  .target(
+                      name: "CSQLCipher",
+                      path: "Sources/CSQLCipher",
+                      cSettings: [
+                          .define("SQLITE_HAS_CODEC"),
+                          .define("SQLCIPHER_CRYPTO_CC"),
+                          .define("SQLITE_EXTRA_INIT", to: "sqlcipher_extra_init"),
+                          .define("SQLITE_EXTRA_SHUTDOWN", to: "sqlcipher_extra_shutdown"),
+                          .define("SQLITE_ENABLE_FTS5"),
+                          .define("SQLITE_TEMP_STORE", to: "2"),
+                          // The amalgamation references debug-only struct members and
+                          // forward functions inside assert(); NDEBUG (always set by the
+                          // official build) compiles those out.
+                          .define("NDEBUG"),
+                          .headerSearchPath("include"),
+                      ],
+                      linkerSettings: [
+                          .linkedFramework("Security"),
+                      ]
+                  ),
+                  .executableTarget(
+                      name: "CedarRecoveryProof",
+                      dependencies: ["CSQLCipher"],
+                      path: "Probe"
+                  )
+              ]
+          )
+          CEDAR_PROBE_PACKAGE
+          cat > "$pkg/Probe/main.swift" <<'CEDAR_PROBE_SWIFT'
+          import Darwin
           import Foundation
-          import CoreGraphics
+          import CryptoKit
           import Security
+          import CSQLCipher
 
-          // Disposable host-context probe. It never queries an item, reads a credential,
-          // unlocks a Keychain, or writes to macOS settings/Keychain databases.
-          guard CommandLine.arguments.count == 3 else { exit(2) }
-          let output = URL(fileURLWithPath: CommandLine.arguments[1])
-          let envOK = ProcessInfo.processInfo.environment["CEDARNOTES_DB_DIR"] == CommandLine.arguments[2]
-          var lines = ["isolation_override_matches=\(envOK)","aqua_session_visible=\(CGSessionCopyCurrentDictionary() != nil)"]
-          var uiAllowed = DarwinBoolean(false)
-          let readUI = SecKeychainGetUserInteractionAllowed(&uiAllowed)
-          if readUI == errSecSuccess {
-              lines.append("default_interaction_allowed=\(uiAllowed.boolValue)")
-          } else {
-              lines.append("default_interaction_allowed=unknown")
-          }
-          // Use no UI for this read-only check so an absent/default Keychain lookup
-          // cannot summon an unlock dialog on the ephemeral host. This is not a claim
-          // about actual item access or about what normal app UI would do.
-          if SecKeychainSetUserInteractionAllowed(false) == errSecSuccess {
-              var kc: SecKeychain?
-              let reference = SecKeychainCopyDefault(&kc)
-              lines.append("default_keychain_found=\(reference == errSecSuccess && kc != nil)")
-              if reference == errSecSuccess, let kc {
-                  var status: SecKeychainStatus = 0
-                  if SecKeychainGetStatus(kc, &status) == errSecSuccess {
-                      lines.append("default_keychain_unlocked=\((status & UInt32(kSecUnlockStateStatus)) != 0)")
-                      lines.append("default_keychain_readable_flag=\((status & UInt32(kSecReadPermStatus)) != 0)")
-                  } else {
-                      lines.append("default_keychain_unlocked=unknown")
-                  }
-              }
-          } else {
-              lines.append("default_keychain_found=unknown")
-          }
-          try (lines.joined(separator: "\n") + "\n").write(to: output, atomically: true, encoding: .utf8)
-          SWIFT_CONTEXT
-          if ! xcrun swiftc "$work/context.swift" -o "$probe" >"$work/context.compile.log" 2>&1; then
-            echo 'FAIL: context helper compilation; private diagnostics not copied.'; exit 1
-          fi
-          codesign --force --sign - "$helper" >"$work/context.sign.log" 2>&1
-          codesign --verify --strict "$helper"
-          override="$work/seed/db"
-          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=12).returncode)' /usr/bin/open -g -n -W -a "$helper" --env "CEDARNOTES_DB_DIR=$override" --args "$work/context.summary" "$override" >"$work/context.launch.log" 2>&1; then
-            echo 'FAIL: normal LaunchServices context probe'; exit 1
-          fi
-          for k in aqua_session_visible default_interaction_allowed default_keychain_found default_keychain_unlocked default_keychain_readable_flag isolation_override_matches; do
-            grep -Fx "$k=true" "$work/context.summary"
-          done
-          echo 'PASS: normal ARM login, available unlocked default Keychain and synthetic directory override verified. No item read or login changes made.'
-      - name: Verify the exact synthetic item is absent before the legacy app creates it
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          test "${GITHUB_ACTIONS:-}" = true
-          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(uname -m)" = arm64
-          cat > "$work/acl-metadata-probe.c" <<'EOF_ACL_METADATA'
-          #include <CoreFoundation/CoreFoundation.h>
-          #include <Security/Security.h>
-          #include <dlfcn.h>
-          #include <stdio.h>
-          #include <string.h>
+          // Disposable QA-only prototype. No CedarNotes app or original Keychain item code.
+          private enum ProofError: Error { case denied, invalid, conflict, closed, io }
+          private let magic = Data("CEDARNOTES-RECOVERY-PROOF-ONLY-v1\n".utf8)
+          private let note = "Synthetic private note marker"
+          private let audio = Data("Synthetic sealed recording marker".utf8)
+          private let fm = FileManager.default
 
-          typedef OSStatus (*CopyRequirement)(SecTrustedApplicationRef, SecRequirementRef *);
-          static const char *yes(int val) {return val ? "true" : "false";}
-          static char service[]="com.cedarbench.cedarnotes.dbkey", account[]="database";
-          static void emit(const char *name,int val){printf("ACL_PROBE %s=%s\n", name,yes(val));}
-          static SecStaticCodeRef load(const char *path) {
-              CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8*)path,strlen(path),true);
-              SecStaticCodeRef code = NULL;
-              if(url) { SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&code); CFRelease(url); }
-              return code;
+          private func random(_ n: Int) -> Data {
+              var x = Data(count: n)
+              precondition(x.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, n, $0.baseAddress!) } == errSecSuccess)
+              return x
           }
-          static CFStringRef cdhashTag(SecStaticCodeRef app) {
-              CFDictionaryRef info = NULL;
-              if (SecCodeCopySigningInformation(app,kSecCSSigningInformation,&info) || !info) return NULL;
-              CFDataRef data=CFDictionaryGetValue(info,kSecCodeInfoUnique);
-              char buf[7+128+1]="cdhash:";
-              if(!data || CFGetTypeID(data)!=CFDataGetTypeID() || CFDataGetLength(data)<=0 || CFDataGetLength(data)>64) {CFRelease(info);return NULL;}
-              for(CFIndex i=0;i<CFDataGetLength(data);i++) snprintf(buf+7+i*2,3,"%02x",CFDataGetBytePtr(data)[i]);
-              CFRelease(info);
-              return CFStringCreateWithCString(NULL,buf,kCFStringEncodingUTF8);
-          }
-          static int fromhex(char c) {
-              if(c>='0' && c<='9') return c-'0';
-              if(c>='a' && c<='f') return c-'a'+10;
-              if(c>='A' && c<='F') return c-'A'+10;
-              return -1;
-          }
-          static CFArrayRef parsePartitions(CFStringRef text) {
-              char b[16385]; UInt8 bytes[8192];
-              if(!text || !CFStringGetCString(text,b,sizeof b,kCFStringEncodingASCII)) return NULL;
-              size_t n=strlen(b);
-              if(!n || n%2 || n/2>sizeof bytes) return NULL;
-              for(size_t i=0;i<n;i+=2){int a=fromhex(b[i]),c=fromhex(b[i+1]); if(a<0 || c<0)return NULL; bytes[i/2]=(UInt8)(a*16+c);}
-              CFDataRef data=CFDataCreate(NULL,bytes,n/2);
-              if(!data) return NULL;
-              CFPropertyListRef value=CFPropertyListCreateWithData(NULL,data,kCFPropertyListImmutable,NULL,NULL);
-              CFRelease(data);
-              if(!value)return NULL;
-              CFArrayRef a=CFGetTypeID(value)==CFDictionaryGetTypeID()?CFDictionaryGetValue(value,CFSTR("Partitions")):NULL;
-              if(a && CFGetTypeID(a)==CFArrayGetTypeID()) CFRetain(a); else a=NULL;
-              CFRelease(value);
-              return a;
-          }
-          static int has(CFArrayRef a,CFStringRef s) {
-              return a && s && CFArrayContainsValue(a,CFRangeMake(0,CFArrayGetCount(a)),s);
-          }
-          static int count(const char *what, CFIndex n){printf("ACL_PROBE %s=%ld\n",what,(long)n);return n>0;}
-          int main(int argc,char **argv){
-              if(argc!=2 && argc!=3)return 2;
-              if (SecKeychainSetUserInteractionAllowed(false)!=errSecSuccess) return 3;
-              SecKeychainRef keychain=NULL;
-              if (SecKeychainCopyDefault(&keychain)!=errSecSuccess || !keychain) return 4;
-              SecKeychainAttribute attrs[]={{kSecServiceItemAttr,sizeof(service)-1,service},{kSecAccountItemAttr,sizeof(account)-1,account}};
-              SecKeychainAttributeList filter={2,attrs};
-              SecKeychainSearchRef search=NULL;
-              OSStatus rc=SecKeychainSearchCreateFromAttributes(keychain,kSecGenericPasswordItemClass,&filter,&search);
-              if(rc || !search) return 5;
-              SecKeychainItemRef item=NULL;
-              rc=SecKeychainSearchCopyNext(search,&item);
-              if(argc==2){
-                  if(strcmp(argv[1],"expect-absent"))return 2;
-                  emit("exact_legacy_item_absent_before_v113_seed",rc==errSecItemNotFound);
-                  return rc==errSecItemNotFound?0:6;
+          private func verified(_ db: URL, _ recording: URL, _ key: Data) -> Bool {
+              // A shipping flow must verify a quiesced, consistent snapshot; don't hide sidecars.
+              guard key.count == 32, ["-wal", "-shm", "-journal"].allSatisfy({ !fm.fileExists(atPath: db.path + $0) }),
+                    let dbv = try? db.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                    dbv.isRegularFile == true, dbv.isSymbolicLink == false,
+                    let av = try? recording.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+                    av.isRegularFile == true, av.isSymbolicLink == false else { return false }
+              var h: OpaquePointer?
+              let rc = sqlite3_open_v2(db.absoluteString + "?mode=ro&immutable=1", &h, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
+              defer { if let h { sqlite3_close(h) } }
+              guard rc == SQLITE_OK, let h,
+                    key.withUnsafeBytes({ sqlite3_key(h, $0.baseAddress, Int32($0.count)) }) == SQLITE_OK else { return false }
+              func query(_ sql: String, equals text: String) -> Bool {
+                  var stmt: OpaquePointer?
+                  defer { if let stmt { sqlite3_finalize(stmt) } }
+                  return sqlite3_prepare_v2(h, sql, -1, &stmt, nil) == SQLITE_OK &&
+                      sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_text(stmt, 0).map { String(cString: $0) } == text &&
+                      sqlite3_step(stmt) == SQLITE_DONE
               }
-              printf("ACL_PROBE exact_metadata_reference_status=%d\n",(int)rc);
-              if(rc || !item) return 7;
-              SecKeychainItemRef other=NULL; rc=SecKeychainSearchCopyNext(search,&other);
-              emit("exact_legacy_item_unique_in_default_keychain",rc==errSecItemNotFound);
-              if(rc!=errSecItemNotFound)return 8;
-              SecAccessRef access=NULL;
-              rc=SecKeychainItemCopyAccess(item,&access);
-              printf("ACL_PROBE copy_access_metadata_status=%d\n",(int)rc);
-              if(rc || !access)return 9;
-              CFArrayRef entries=NULL;
-              rc=SecAccessCopyACLList(access,&entries);
-              if(rc || !entries)return 10;
-              SecStaticCodeRef old=load(argv[1]),candidate=load(argv[2]);
-              if(!old || !candidate)return 11;
-              CFStringRef oldHash=cdhashTag(old),candidateHash=cdhashTag(candidate);
-              if(!oldHash || !candidateHash)return 12;
-              emit("old_and_candidate_code_directory_hash_differ",!CFEqual(oldHash,candidateHash));
-              CopyRequirement copyReq=(CopyRequirement)dlsym(RTLD_DEFAULT,"SecTrustedApplicationCopyRequirement");
-              emit("diagnostic_requirement_metadata_symbol_available",copyReq!=NULL);
-              CFIndex decrypt=0, trust=0, part=0, partCount=0, cdhashReq=0, idReq=0, oldValid=0, newValid=0, promptReauth=0;
-              int oldInPart=0,newInPart=0,partDecoded=0;
-              for (CFIndex i=0;i<CFArrayGetCount(entries);i++) {
-                  SecACLRef acl=(SecACLRef)CFArrayGetValueAtIndex(entries,i);
-                  CFArrayRef auth=SecACLCopyAuthorizations(acl), apps=NULL;
-                  CFStringRef desc=NULL; SecKeychainPromptSelector selector=0;
-                  if (!auth || SecACLCopyContents(acl,&apps,&desc,&selector))continue;
-                  if (has(auth,CFSTR("ACLAuthorizationPartitionID"))) {
-                      part++;
-                      CFArrayRef partitions=parsePartitions(desc);
-                      if(partitions){partDecoded=1;partCount+=CFArrayGetCount(partitions);oldInPart|=has(partitions,oldHash);newInPart|=has(partitions,candidateHash);CFRelease(partitions);}
-                  }
-                  if (has(auth,kSecACLAuthorizationDecrypt) || has(auth,kSecACLAuthorizationKeychainItemRead)) {
-                      decrypt++;
-                      if (selector & kSecKeychainPromptRequirePassphase)promptReauth++;
-                      for (CFIndex j=0;apps && j<CFArrayGetCount(apps);j++) {
-                          trust++;
-                          SecTrustedApplicationRef a=(SecTrustedApplicationRef)CFArrayGetValueAtIndex(apps,j);
-                          SecRequirementRef req=NULL;
-                          if(!copyReq || copyReq(a,&req) || !req) continue;
-                          CFStringRef string=NULL;
-                          if(!SecRequirementCopyString(req,kSecCSDefaultFlags,&string) && string) {
-                              if(CFStringHasPrefix(string,CFSTR("cdhash ")))cdhashReq++;
-                              if(CFEqual(string,CFSTR("identifier \"com.cedarnotes.app\"")))idReq++;
-                              CFRelease(string);
-                          }
-                          if(SecStaticCodeCheckValidity(old,kSecCSDefaultFlags,req)==errSecSuccess)oldValid++;
-                          if(SecStaticCodeCheckValidity(candidate,kSecCSDefaultFlags,req)==errSecSuccess)newValid++;
-                          CFRelease(req);
-                      }
-                  }
-                  if (apps)CFRelease(apps);
-                  if (desc)CFRelease(desc);
-                  CFRelease(auth);
+              guard query("PRAGMA quick_check;", equals: "ok"), query("SELECT title FROM notes WHERE id = 1;", equals: note),
+                    let bytes = try? Data(contentsOf: recording), let box = try? AES.GCM.SealedBox(combined: bytes),
+                    let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key)) else { return false }
+              return plain == audio
+          }
+          private func createFixture(_ db: URL, _ recording: URL, _ key: Data) throws {
+              var handle: OpaquePointer?
+              let rc = sqlite3_open_v2(db.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
+              defer { if let handle { sqlite3_close(handle) } }
+              let sql = "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL); INSERT INTO notes VALUES (1, '\(note)');"
+              guard rc == SQLITE_OK, let h = handle,
+                    key.withUnsafeBytes({ sqlite3_key(h, $0.baseAddress, Int32($0.count)) }) == SQLITE_OK,
+                    sqlite3_exec(h, sql, nil, nil, nil) == SQLITE_OK,
+                    let sealed = try AES.GCM.seal(audio, using: SymmetricKey(data: key)).combined else { throw ProofError.io }
+              try sealed.write(to: recording, options: [.withoutOverwriting])
+          }
+          private struct RecoveryProof {
+              // Production must bind this to the chosen library and require explicit UI consent.
+              let scope: Data
+              let db: URL
+              let recording: URL
+              var header: Data { magic + scope }
+              func check(_ key: Data) -> Bool { verified(db, recording, key) }
+              func makeCopy(approved: Bool, authorizedKey: () -> Data?, code: Data, path: URL) throws {
+                  guard approved else { throw ProofError.denied }
+                  guard code.count == 32, let key = authorizedKey(), check(key),
+                        let payload = try AES.GCM.seal(key, using: SymmetricKey(data: code), authenticating: header).combined else { throw ProofError.invalid }
+                  let content = header + payload
+                  // Prepare privately on the same volume, verify through the decrypt path,
+                  // then link to the final name atomically, failing if any file is present.
+                  let tempDir = path.deletingLastPathComponent().appendingPathComponent(".staged-\(UUID().uuidString)", isDirectory: true)
+                  try fm.createDirectory(at: tempDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+                  defer { try? fm.removeItem(at: tempDir) }
+                  let staged = tempDir.appendingPathComponent("copy")
+                  try content.write(to: staged, options: [.withoutOverwriting])
+                  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
+                  guard try unlock(Data(contentsOf: staged), code: code) == key else { throw ProofError.invalid }
+                  let linkResult = staged.path.withCString { source in path.path.withCString { target in Darwin.link(source, target) } }
+                  guard linkResult == 0 else { throw ProofError.conflict }
               }
-              count("decrypt_or_read_acl_count",decrypt);count("trusted_application_count_for_read_or_decrypt",trust);
-              count("trusted_application_cdhash_led_requirement_count",cdhashReq);count("trusted_application_identifier_only_requirement_count",idReq);
-              count("trusted_application_requirement_matches_exact_v113_count",oldValid);count("trusted_application_requirement_matches_exact_candidate_count",newValid);
-              count("read_acl_requires_password_selector_count",promptReauth);
-              count("partition_acl_count",part);emit("partition_metadata_parsed",partDecoded);count("partition_entry_count",partCount);
-              emit("partition_contains_exact_v113_cdhash",oldInPart);emit("partition_contains_exact_candidate_cdhash",newInPart);
-              emit("no_credential_value_requested_or_access_policy_changed",1);
-              return 0;
+              func unlock(_ bytes: Data, code: Data) throws -> Data {
+                  guard code.count == 32, bytes.count == header.count + 60, bytes.starts(with: header) else { throw ProofError.invalid }
+                  let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(header.count))
+                  let key = try AES.GCM.open(box, using: SymmetricKey(data: code), authenticating: header)
+                  guard check(key) else { throw ProofError.invalid }
+                  return key
+              }
           }
-          EOF_ACL_METADATA
-          xcrun clang -Wno-deprecated-declarations -Wall -Wextra -framework Security -framework CoreFoundation "$work/acl-metadata-probe.c" -o "$work/acl-metadata-probe"
-          python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=25).returncode)' "$work/acl-metadata-probe" expect-absent
-      - name: Seed disposable library through exact old app
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+
+          private func pass(_ name: String, _ ok: @autoclosure () -> Bool) throws {
+              let result = ok()
+              print("RECOVERY_PROOF \(name)=\(result)")
+              if !result { throw ProofError.invalid }
           }
-          legacy="$work/legacy-v1.1.3.zip"
-          curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$legacy"
-          printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$legacy" | shasum -a 256 -c -
-          mkdir "$work/installed"
-          ditto -x -k "$legacy" "$work/installed"
-          installed="$work/installed/CedarNotes.app"
-          verify "$installed" 1.1.3
-          base="$work/public-fixture-base.tar.gz"
-          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$base"
-          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$base" | shasum -a 256 -c -
-          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
-          tar -xzf "$base" -C "$work" "$fixture_dir"
-          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=90).returncode)' "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
-            echo 'FAIL: v1.1.3 fixture seeding or self-test. Raw fixture logs were not published.'
-            exit 1
-          fi
-          export CEDARNOTES_DB_DIR="$work/seed/db"
-          mkdir -p "$CEDARNOTES_DB_DIR/audio"
-          printf '%s' 'synthetic recording marker' > "$CEDARNOTES_DB_DIR/audio/migration-fixture.wav"
-          defaults write com.cedarnotes.app askBeforeRecording -bool false
-          defaults write com.cedarnotes.app autoDetect -bool false
-          echo "PASS: exact v1.1.3 native self-test seeded the synthetic fixture and preferences."
-      - name: Compare only the exact synthetic Keychain item access metadata with both signed bundles
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          test "${GITHUB_ACTIONS:-}" = true
-          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
-          test "$(uname -m)" = arm64
-          python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=25).returncode)' "$work/acl-metadata-probe" "$work/installed/CedarNotes.app" "$work/extracted/CedarNotes.app"
-      - name: Delete private synthetic logs and fixture on runner
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf -- "$RUNNER_TEMP/cedarnotes-exact-diag"
+          private func rejected(_ body: () throws -> Void) -> Bool {
+              do { try body(); return false } catch { return true }
+          }
+          private func run() throws {
+              let args = CommandLine.arguments
+              guard args.count == 3, let temp = ProcessInfo.processInfo.environment["RUNNER_TEMP"],
+                    ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+                    ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted" else { throw ProofError.closed }
+              let root = URL(fileURLWithPath: args[2], isDirectory: true).resolvingSymlinksInPath()
+              guard root.deletingLastPathComponent() == URL(fileURLWithPath: temp, isDirectory: true).resolvingSymlinksInPath(),
+                    root.lastPathComponent.hasPrefix("cedar-recovery-proof-") else { throw ProofError.closed }
+              let db = root.appendingPathComponent("synthetic.sqlite"), recording = root.appendingPathComponent("synthetic.wav.enc"),
+                  copy = root.appendingPathComponent("recovery-proof.sealed"), denied = root.appendingPathComponent("denied-write.sealed")
+              if args[1] == "verify-second-process" {
+                  let input = FileHandle.standardInput.readDataToEndOfFile()
+                  guard input.count == 48 else { throw ProofError.invalid }
+                  let proof = RecoveryProof(scope: Data(input.suffix(16)), db: db, recording: recording)
+                  let code = Data(input.prefix(32)), bytes = try Data(contentsOf: copy)
+                  let got = try proof.unlock(bytes, code: code)
+                  try pass("independent_process_SQLCipher_and_sealed_audio_readback", proof.check(got))
+                  return
+              }
+              guard args[1] == "make-and-test" else { throw ProofError.closed }
+              let key = random(32), code = random(32), scope = random(16)
+              try createFixture(db, recording, key)
+              let proof = RecoveryProof(scope: scope, db: db, recording: recording)
+              let before = try [db, recording].map { try SHA256.hash(data: Data(contentsOf: $0)) }
+              let originalReadable = proof.check(key)
+              try pass("original_synthetic_SQLCipher_and_sealed_audio_valid", originalReadable)
+              try pass("fresh_random_key_cannot_read_existing_fixture", !proof.check(random(32)))
+              var touched = false
+              let noGrant = rejected { try proof.makeCopy(approved: false, authorizedKey: { touched = true; return key }, code: code, path: denied) }
+              try pass("cancel_never_attempts_legacy_read_or_write", noGrant && !touched && !fm.fileExists(atPath: denied.path))
+              let noKey = rejected { try proof.makeCopy(approved: true, authorizedKey: { nil }, code: code, path: denied) }
+              try pass("unavailable_legacy_key_never_creates_recovery_copy", noKey && !fm.fileExists(atPath: denied.path))
+              let wrongKey = rejected { try proof.makeCopy(approved: true, authorizedKey: { random(32) }, code: code, path: denied) }
+              try pass("wrong_key_requires_no_rewrite_and_creates_no_recovery_copy", wrongKey && !fm.fileExists(atPath: denied.path))
+              try proof.makeCopy(approved: true, authorizedKey: { key }, code: code, path: copy)
+              let first = try Data(contentsOf: copy)
+              let secondWrite = rejected { try proof.makeCopy(approved: true, authorizedKey: { key }, code: random(32), path: copy) }
+              let afterSecond = try Data(contentsOf: copy)
+              try pass("first_copy_adds_new_name_and_second_does_not_overwrite", secondWrite && first == afterSecond)
+              var tampered = first; tampered[tampered.index(before: tampered.endIndex)] ^= 1
+              let badCode = rejected { _ = try proof.unlock(first, code: random(32)) }
+              let badBlob = rejected { _ = try proof.unlock(tampered, code: code) }
+              let badScope = rejected { _ = try RecoveryProof(scope: random(16), db: db, recording: recording).unlock(first, code: code) }
+              try pass("wrong_recovery_code_scope_and_modified_copy_all_refused", badCode && badBlob && badScope)
+              let child = Process(), pipe = Pipe()
+              child.executableURL = URL(fileURLWithPath: args[0]).standardizedFileURL
+              child.arguments = ["verify-second-process", root.path]; child.standardInput = pipe
+              try child.run()
+              try pipe.fileHandleForWriting.write(contentsOf: code + scope) // Generated synthetic values, never argv, log or disk.
+              try pipe.fileHandleForWriting.close()
+              child.waitUntilExit()
+              try pass("independent_process_completed", child.terminationStatus == 0)
+              let after = try [db, recording].map { try SHA256.hash(data: Data(contentsOf: $0)) }
+              try pass("encrypted_library_and_audio_bytes_unchanged_and_no_sidecars", before == after &&
+                       ["-wal", "-shm", "-journal"].allSatisfy { !fm.fileExists(atPath: db.path + $0) })
+              print("RECOVERY_PROOF no_keychain_api_other_than_random_generation_and_no_password_collection=true")
+          }
+
+          do { try run() } catch { print("RECOVERY_PROOF stopped_on_error=true"); exit(1) }
+          CEDAR_PROBE_SWIFT
+          cd "$pkg"
+          swift build -c release --product CedarRecoveryProof
+          path="$(swift build -c release --show-bin-path)/CedarRecoveryProof"
+          test -x "$path"
+          python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=35).returncode)' "$path" make-and-test "$work"
