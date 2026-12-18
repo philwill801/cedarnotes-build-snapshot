@@ -1,231 +1,409 @@
-name: CedarNotes native synthetic encrypted recovery proof
+name: CedarNotes retained exact ARM recovery GUI rehearsal
 on:
   workflow_dispatch:
 permissions:
+  actions: read
   contents: read
 jobs:
   arm:
     if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
     runs-on: xcode-27
     timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [prepared, unprepared]
     steps:
-      - name: Read pinned sanitized source only
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+      - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          persist-credentials: false
-      - name: Compile and run the synthetic encrypted recovery proof
+          run-id: '50209118795'
+          artifact-ids: '17188685438'
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cedar-recovery-qa-zip
+      - name: Verify signed ARM artifact and stage synthetic fixture
         shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          PIN: 'ba06c4d671394a6241314774ffceae2f8650fa2ab7cb113dfb9c0023a5d7ec3f'
         run: |
           set -euo pipefail
           umask 077
           test "${GITHUB_ACTIONS:-}" = true
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(uname -m)" = arm64
-          archive="$GITHUB_WORKSPACE/cedarnotes-reviewed-source.tar.gz"
-          printf '%s  %s\n' 67edf6fe50aeeca652f5611cf425f06fbbe8d0f354aa6b61ad18b7f9b456d6e5 "$archive" | shasum -a 256 -c -
-          work="$(mktemp -d "$RUNNER_TEMP/cedar-recovery-proof-XXXXXXXX")"
-          trap 'rm -rf -- "$work"' EXIT
-          tar -xzf "$archive" -C "$work"
-          pkg="$work/cedarnotes"
-          test -f "$pkg/Sources/CSQLCipher/sqlite3.c" && test ! -e "$pkg/config"
-          mkdir -m 700 "$pkg/Probe"
-          cat > "$pkg/Package.swift" <<'CEDAR_PROBE_PACKAGE'
-          // swift-tools-version:5.9
-          import PackageDescription
-
-          let package = Package(
-              name: "CedarRecoveryProof",
-              platforms: [
-                  .macOS(.v14)
-              ],
-              targets: [
-                  // Vendored SQLCipher 4.20.0 amalgamation (see Sources/CSQLCipher/VENDORED.md).
-                  // SQLCIPHER_CRYPTO_CC uses Apple's CommonCrypto, no third-party crypto.
-                  .target(
-                      name: "CSQLCipher",
-                      path: "Sources/CSQLCipher",
-                      cSettings: [
-                          .define("SQLITE_HAS_CODEC"),
-                          .define("SQLCIPHER_CRYPTO_CC"),
-                          .define("SQLITE_EXTRA_INIT", to: "sqlcipher_extra_init"),
-                          .define("SQLITE_EXTRA_SHUTDOWN", to: "sqlcipher_extra_shutdown"),
-                          .define("SQLITE_ENABLE_FTS5"),
-                          .define("SQLITE_TEMP_STORE", to: "2"),
-                          // The amalgamation references debug-only struct members and
-                          // forward functions inside assert(); NDEBUG (always set by the
-                          // official build) compiles those out.
-                          .define("NDEBUG"),
-                          .headerSearchPath("include"),
-                      ],
-                      linkerSettings: [
-                          .linkedFramework("Security"),
-                      ]
-                  ),
-                  .executableTarget(
-                      name: "CedarRecoveryProof",
-                      dependencies: ["CSQLCipher"],
-                      path: "Probe"
-                  )
-              ]
-          )
-          CEDAR_PROBE_PACKAGE
-          cat > "$pkg/Probe/main.swift" <<'CEDAR_PROBE_SWIFT'
-          import Darwin
+          test "$(id -u)" = "$(stat -f %u /dev/console)"
+          test ! -e "$HOME/Library/Application Support/CedarNotes"
+          if /usr/bin/pgrep -x CedarNotes; then echo 'FAIL: unexpected prior CedarNotes process'; exit 1; fi
+          w="$RUNNER_TEMP/cedar-in-app-gui"
+          mkdir -m 700 -p "$w/candidate" "$w/installed" "$w/visuals"
+          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY.zip"
+          test -f "$file" && test ! -L "$file"
+          test "$(find "$RUNNER_TEMP/cedar-recovery-qa-zip" -type f | wc -l | tr -d ' ')" = 1
+          [[ "$PIN" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$PIN" "$file" | shasum -a 256 -c -
+          ditto -x -k "$file" "$w/candidate"
+          app="$w/candidate/CedarNotes.app"
+          seed="$w/installed/CedarNotes.app"
+          exe=Contents/MacOS/CedarNotes
+          verify() {
+            test "$(lipo -archs "$1/$exe")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.4
+          printf '%s  %s\n' 8155a4952cd477a501a4f2d89f334f0b66c9a27b51d531187bf1e7ebfb5b3aaa "$app/$exe" | shasum -a 256 -c -
+          echo 'RECOVERY_GUI exact_retained_executable_hash_verified=true'
+          if [ "$SCENARIO" = prepared ]; then
+            ditto "$app" "$seed"
+            /usr/libexec/PlistBuddy -c 'Set CFBundleVersion 11499' "$seed/Contents/Info.plist"
+            codesign --force --deep --sign - -r='designated => identifier "com.cedarnotes.app"' "$seed"
+            verify "$seed"
+          else
+            old="$w/legacy-v113.zip"
+            curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$old"
+            printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$old" | shasum -a 256 -c -
+            ditto -x -k "$old" "$w/installed"
+            verify "$seed"
+            printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$seed/$exe" | shasum -a 256 -c -
+          fi
+          seed_hash="$(codesign -dvvv "$seed" 2>&1 | sed -n 's/^CDHash=//p')"
+          exact_hash="$(codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')"
+          [[ "$seed_hash" =~ ^[a-f0-9]{40}$ && "$exact_hash" =~ ^[a-f0-9]{40}$ ]]
+          test "$seed_hash" != "$exact_hash"
+          echo 'RECOVERY_GUI different_seed_vs_retained_candidate_code_directory_hash=true'
+          shasum -a 256 "$seed/$exe" | awk '{print $1}' > "$w/seed-binary-sha"
+          fixture="$w/input.tgz"
+          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$fixture"
+          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$fixture" | shasum -a 256 -c -
+          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
+          tar -xzf "$fixture" -C "$w" "$fixture_dir"
+          defaults write com.cedarnotes.app askBeforeRecording -bool false
+          defaults write com.cedarnotes.app autoDetect -bool false
+          defaults write com.cedarnotes.app cedarnotes.entities.v2 -bool true
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=90).returncode)' "$seed/$exe" --selftest "$w/$fixture_dir" --selftest-work "$w/seed" >"$w/seed.private.log" 2>&1; then
+            echo 'FAIL: seed fixture did not complete, raw logs not published.'; exit 1
+          fi
+          test -f "$w/seed/db/cedarnotes.sqlite" && test ! -L "$w/seed/db/cedarnotes.sqlite"
+          mkdir -m 700 -p "$w/seed/db/audio"
+          printf '%s' 'synthetic recording marker' > "$w/seed/db/audio/migration-fixture.wav"
+          echo 'RECOVERY_GUI four_note_synthetic_encrypted_fixture_seeded=true'
+      - id: rehearsal
+        name: Rehearse actual CedarNotes GUI with prepared or unprepared legacy data
+        shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          umask 077
+          w="$RUNNER_TEMP/cedar-in-app-gui"
+          cat > "$w/gui.swift" <<'CEDAR_RECOVERY_AX'
+          import AppKit
+          import ApplicationServices
+          import CoreGraphics
           import Foundation
-          import CryptoKit
-          import Security
-          import CSQLCipher
-
-          // Disposable QA-only prototype. No CedarNotes app or original Keychain item code.
-          private enum ProofError: Error { case denied, invalid, conflict, closed, io }
-          private let magic = Data("CEDARNOTES-RECOVERY-PROOF-ONLY-v1\n".utf8)
-          private let note = "Synthetic private note marker"
-          private let audio = Data("Synthetic sealed recording marker".utf8)
-          private let fm = FileManager.default
-
-          private func random(_ n: Int) -> Data {
-              var x = Data(count: n)
-              precondition(x.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, n, $0.baseAddress!) } == errSecSuccess)
-              return x
+          
+          func value(_ e: AXUIElement, _ k: String) -> CFTypeRef? {
+              var v: CFTypeRef?
+              return AXUIElementCopyAttributeValue(e, k as CFString, &v) == .success ? v : nil
           }
-          private func verified(_ db: URL, _ recording: URL, _ key: Data) -> Bool {
-              // A shipping flow must verify a quiesced, consistent snapshot; don't hide sidecars.
-              guard key.count == 32, ["-wal", "-shm", "-journal"].allSatisfy({ !fm.fileExists(atPath: db.path + $0) }),
-                    let dbv = try? db.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                    dbv.isRegularFile == true, dbv.isSymbolicLink == false,
-                    let av = try? recording.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-                    av.isRegularFile == true, av.isSymbolicLink == false else { return false }
-              var h: OpaquePointer?
-              let rc = sqlite3_open_v2(db.absoluteString + "?mode=ro&immutable=1", &h, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
-              defer { if let h { sqlite3_close(h) } }
-              guard rc == SQLITE_OK, let h,
-                    key.withUnsafeBytes({ sqlite3_key(h, $0.baseAddress, Int32($0.count)) }) == SQLITE_OK else { return false }
-              func query(_ sql: String, equals text: String) -> Bool {
-                  var stmt: OpaquePointer?
-                  defer { if let stmt { sqlite3_finalize(stmt) } }
-                  return sqlite3_prepare_v2(h, sql, -1, &stmt, nil) == SQLITE_OK &&
-                      sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_text(stmt, 0).map { String(cString: $0) } == text &&
-                      sqlite3_step(stmt) == SQLITE_DONE
+          func string(_ e: AXUIElement, _ k: String) -> String { value(e, k) as? String ?? "" }
+          func nodes(_ el: AXUIElement, _ max: Int) -> [AXUIElement] {
+              var queue = [el], result: [AXUIElement] = []
+              while !queue.isEmpty && result.count < max {
+                  let node = queue.removeFirst()
+                  result.append(node)
+                  if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                      queue.append(contentsOf: children.prefix(55))
+                  }
               }
-              guard query("PRAGMA quick_check;", equals: "ok"), query("SELECT title FROM notes WHERE id = 1;", equals: note),
-                    let bytes = try? Data(contentsOf: recording), let box = try? AES.GCM.SealedBox(combined: bytes),
-                    let plain = try? AES.GCM.open(box, using: SymmetricKey(data: key)) else { return false }
-              return plain == audio
+              return result
           }
-          private func createFixture(_ db: URL, _ recording: URL, _ key: Data) throws {
-              var handle: OpaquePointer?
-              let rc = sqlite3_open_v2(db.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
-              defer { if let handle { sqlite3_close(handle) } }
-              let sql = "CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL); INSERT INTO notes VALUES (1, '\(note)');"
-              guard rc == SQLITE_OK, let h = handle,
-                    key.withUnsafeBytes({ sqlite3_key(h, $0.baseAddress, Int32($0.count)) }) == SQLITE_OK,
-                    sqlite3_exec(h, sql, nil, nil, nil) == SQLITE_OK,
-                    let sealed = try AES.GCM.seal(audio, using: SymmetricKey(data: key)).combined else { throw ProofError.io }
-              try sealed.write(to: recording, options: [.withoutOverwriting])
+          func matches(_ node: AXUIElement, id: String, title: String?) -> Bool {
+              if string(node, kAXIdentifierAttribute) == id && !id.isEmpty { return true }
+              guard let title else { return false }
+              return [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,kAXPlaceholderValueAttribute].contains { string(node,$0) == title }
           }
-          private struct RecoveryProof {
-              // Production must bind this to the chosen library and require explicit UI consent.
-              let scope: Data
-              let db: URL
-              let recording: URL
-              var header: Data { magic + scope }
-              func check(_ key: Data) -> Bool { verified(db, recording, key) }
-              func makeCopy(approved: Bool, authorizedKey: () -> Data?, code: Data, path: URL) throws {
-                  guard approved else { throw ProofError.denied }
-                  guard code.count == 32, let key = authorizedKey(), check(key),
-                        let payload = try AES.GCM.seal(key, using: SymmetricKey(data: code), authenticating: header).combined else { throw ProofError.invalid }
-                  let content = header + payload
-                  // Prepare privately on the same volume, verify through the decrypt path,
-                  // then link to the final name atomically, failing if any file is present.
-                  let tempDir = path.deletingLastPathComponent().appendingPathComponent(".staged-\(UUID().uuidString)", isDirectory: true)
-                  try fm.createDirectory(at: tempDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-                  defer { try? fm.removeItem(at: tempDir) }
-                  let staged = tempDir.appendingPathComponent("copy")
-                  try content.write(to: staged, options: [.withoutOverwriting])
-                  try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: staged.path)
-                  guard try unlock(Data(contentsOf: staged), code: code) == key else { throw ProofError.invalid }
-                  let linkResult = staged.path.withCString { source in path.path.withCString { target in Darwin.link(source, target) } }
-                  guard linkResult == 0 else { throw ProofError.conflict }
+          func readCode(_ e: AXUIElement) -> String? {
+              for k in [kAXValueAttribute,kAXTitleAttribute,kAXDescriptionAttribute] {
+                  let text = string(e,k).trimmingCharacters(in: .whitespacesAndNewlines)
+                  if text.utf8.count == 44, let b = Data(base64Encoded: text), b.count == 32, b.base64EncodedString() == text { return text }
               }
-              func unlock(_ bytes: Data, code: Data) throws -> Data {
-                  guard code.count == 32, bytes.count == header.count + 60, bytes.starts(with: header) else { throw ProofError.invalid }
-                  let box = try AES.GCM.SealedBox(combined: bytes.dropFirst(header.count))
-                  let key = try AES.GCM.open(box, using: SymmetricKey(data: code), authenticating: header)
-                  guard check(key) else { throw ProofError.invalid }
-                  return key
+              return nil
+          }
+          
+          let args = CommandLine.arguments, env = ProcessInfo.processInfo.environment
+          let manager = NSWorkspace.shared
+          let keys = ["backup":("","Backup"), "begin":("libraryRecoveryBegin","Set up local recovery"),
+                      "enable":("libraryRecoveryEnable","Enable local recovery"), "unlock":("libraryRecoveryUnlock","Unlock library"),
+                      "cancel":("","Cancel")]
+          let fields = ["confirm":("libraryRecoveryConfirm","Re-enter the saved CedarNotes code"),
+                        "recovery-code":("libraryRecoveryCode","CedarNotes recovery code")]
+          guard args.count >= 3, let pid = pid_t(args[2]), pid > 1, env["GITHUB_ACTIONS"] == "true",
+                env["RUNNER_ENVIRONMENT"] == "github-hosted", let temporary = env["RUNNER_TEMP"], AXIsProcessTrusted(),
+                let process = NSRunningApplication(processIdentifier: pid),
+                let bundle = process.bundleURL, bundle.lastPathComponent == "CedarNotes.app",
+                bundle.resolvingSymlinksInPath().path.hasPrefix(URL(fileURLWithPath: temporary).resolvingSymlinksInPath().path + "/cedar-in-app-gui/") else { exit(2) }
+          let app = AXUIElementCreateApplication(pid)
+          AXUIElementSetMessagingTimeout(app, 0.15)
+          let windows = value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+          let targets = windows.filter { string($0,kAXTitleAttribute) == "CedarNotes" }
+          if args[1] == "quit" { exit(process.terminate() ? 0 : 3) }
+          guard targets.count == 1 else { exit(3) }
+          let tree = nodes(targets[0], 900)
+          func unique(_ role: String, _ id: String, _ title: String?) -> AXUIElement? {
+              let found = tree.filter { string($0,kAXRoleAttribute) == role && matches($0,id:id,title:title) }
+              return found.count == 1 ? found[0] : nil
+          }
+          
+          switch args[1] {
+          case "resize":
+              var size = CGSize(width: 1000, height: 730)
+              guard let axSize = AXValueCreate(.cgSize, &size),
+                    AXUIElementSetAttributeValue(targets[0], kAXSizeAttribute as CFString, axSize) == .success else { exit(5) }
+          case "observe":
+              let safeText = tree.filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }.flatMap { e in
+                  [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute].map { string(e,$0) }
+              }.joined(separator:" ").lowercased()
+              func emit(_ name: String, _ yes: Bool) { print("GUI \(name)=\(yes)") }
+              emit("recovery_locked", unique(kAXButtonRole,"libraryRecoveryUnlock","Unlock library") != nil)
+              emit("recovery_refused", safeText.contains("could not verify the code and encrypted library"))
+              emit("recovery_enabled", safeText.contains("local recovery enabled") || safeText.contains("a local recovery copy exists"))
+              emit("setup_available", unique(kAXButtonRole,"libraryRecoveryBegin","Set up local recovery") != nil)
+              emit("library_fixture_notes", safeText.contains("investor call with alpine ventures") && safeText.contains("team sync"))
+              emit("startup_waiting",safeText.contains("still waiting for the library") || safeText.contains("could not open your library"))
+              emit("capture_control_present",unique(kAXButtonRole,"","Record speakerphone") != nil)
+          case "click", "clickable":
+              guard args.count == 4, let pick = keys[args[3]], let node = unique(kAXButtonRole,pick.0,pick.1),
+                    (value(node,kAXEnabledAttribute) as? NSNumber)?.boolValue == true else { exit(4) }
+              if args[1] == "click" { guard AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else { exit(5) } }
+          case "read-generated":
+              guard unique(kAXButtonRole,"libraryRecoveryEnable","Enable local recovery") != nil else { exit(4) }
+              let explicit = tree.filter { string($0,kAXIdentifierAttribute) == "libraryRecoveryNewCode" }.compactMap(readCode)
+              let values = explicit.isEmpty ? tree.filter { string($0,kAXRoleAttribute) == kAXStaticTextRole }.compactMap(readCode) : explicit
+              guard Set(values).count == 1, let code = values.first else { exit(5) }
+              // The fixture driver pipes this test-only code in memory, never to logs or disk.
+              FileHandle.standardOutput.write(Data(code.utf8))
+          case "set-code":
+              guard args.count == 4, let pick = fields[args[3]], let node = unique(kAXTextFieldRole,pick.0,pick.1),
+                    string(node,kAXSubroleAttribute) == "AXSecureTextField" else { exit(4) }
+              let bytes = FileHandle.standardInput.readDataToEndOfFile()
+              guard bytes.count == 44, let text = String(data:bytes,encoding:.utf8),
+                    let decoded = Data(base64Encoded:text), decoded.count == 32, decoded.base64EncodedString() == text else { exit(4) }
+              guard AXUIElementSetAttributeValue(node,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success else { exit(5) }
+              if AXUIElementSetAttributeValue(node,kAXValueAttribute as CFString,text as CFString) != .success {
+                  // Fallback only for an already-focused CedarNotes product SecureField;
+                  // this is a synthetic recovery code, never a macOS credential dialog.
+                  guard (value(node,kAXFocusedAttribute) as? NSNumber)?.boolValue == true else { exit(5) }
+                  let chars = Array(text.utf16)
+                  guard let down = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),
+                        let up = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { exit(5) }
+                  down.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+                  up.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+                  down.postToPid(pid); up.postToPid(pid)
               }
+          case "window-id":
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+              let own = list.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+                  ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 &&
+                  (($0[kCGWindowName as String] as? String) == "CedarNotes" ||
+                  (($0[kCGWindowBounds as String] as? [String: NSNumber])?["Width"]?.doubleValue ?? 0) >= 650) }
+              guard own.count == 1, let id = own[0][kCGWindowNumber as String] as? NSNumber else { exit(5) }
+              print(id.uint32Value)
+          default: exit(2)
           }
-
-          private func pass(_ name: String, _ ok: @autoclosure () -> Bool) throws {
-              let result = ok()
-              print("RECOVERY_PROOF \(name)=\(result)")
-              if !result { throw ProofError.invalid }
-          }
-          private func rejected(_ body: () throws -> Void) -> Bool {
-              do { try body(); return false } catch { return true }
-          }
-          private func run() throws {
-              let args = CommandLine.arguments
-              guard args.count == 3, let temp = ProcessInfo.processInfo.environment["RUNNER_TEMP"],
-                    ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
-                    ProcessInfo.processInfo.environment["RUNNER_ENVIRONMENT"] == "github-hosted" else { throw ProofError.closed }
-              let root = URL(fileURLWithPath: args[2], isDirectory: true).resolvingSymlinksInPath()
-              guard root.deletingLastPathComponent() == URL(fileURLWithPath: temp, isDirectory: true).resolvingSymlinksInPath(),
-                    root.lastPathComponent.hasPrefix("cedar-recovery-proof-") else { throw ProofError.closed }
-              let db = root.appendingPathComponent("synthetic.sqlite"), recording = root.appendingPathComponent("synthetic.wav.enc"),
-                  copy = root.appendingPathComponent("recovery-proof.sealed"), denied = root.appendingPathComponent("denied-write.sealed")
-              if args[1] == "verify-second-process" {
-                  let input = FileHandle.standardInput.readDataToEndOfFile()
-                  guard input.count == 48 else { throw ProofError.invalid }
-                  let proof = RecoveryProof(scope: Data(input.suffix(16)), db: db, recording: recording)
-                  let code = Data(input.prefix(32)), bytes = try Data(contentsOf: copy)
-                  let got = try proof.unlock(bytes, code: code)
-                  try pass("independent_process_SQLCipher_and_sealed_audio_readback", proof.check(got))
-                  return
-              }
-              guard args[1] == "make-and-test" else { throw ProofError.closed }
-              let key = random(32), code = random(32), scope = random(16)
-              try createFixture(db, recording, key)
-              let proof = RecoveryProof(scope: scope, db: db, recording: recording)
-              let before = try [db, recording].map { try SHA256.hash(data: Data(contentsOf: $0)) }
-              let originalReadable = proof.check(key)
-              try pass("original_synthetic_SQLCipher_and_sealed_audio_valid", originalReadable)
-              try pass("fresh_random_key_cannot_read_existing_fixture", !proof.check(random(32)))
-              var touched = false
-              let noGrant = rejected { try proof.makeCopy(approved: false, authorizedKey: { touched = true; return key }, code: code, path: denied) }
-              try pass("cancel_never_attempts_legacy_read_or_write", noGrant && !touched && !fm.fileExists(atPath: denied.path))
-              let noKey = rejected { try proof.makeCopy(approved: true, authorizedKey: { nil }, code: code, path: denied) }
-              try pass("unavailable_legacy_key_never_creates_recovery_copy", noKey && !fm.fileExists(atPath: denied.path))
-              let wrongKey = rejected { try proof.makeCopy(approved: true, authorizedKey: { random(32) }, code: code, path: denied) }
-              try pass("wrong_key_requires_no_rewrite_and_creates_no_recovery_copy", wrongKey && !fm.fileExists(atPath: denied.path))
-              try proof.makeCopy(approved: true, authorizedKey: { key }, code: code, path: copy)
-              let first = try Data(contentsOf: copy)
-              let secondWrite = rejected { try proof.makeCopy(approved: true, authorizedKey: { key }, code: random(32), path: copy) }
-              let afterSecond = try Data(contentsOf: copy)
-              try pass("first_copy_adds_new_name_and_second_does_not_overwrite", secondWrite && first == afterSecond)
-              var tampered = first; tampered[tampered.index(before: tampered.endIndex)] ^= 1
-              let badCode = rejected { _ = try proof.unlock(first, code: random(32)) }
-              let badBlob = rejected { _ = try proof.unlock(tampered, code: code) }
-              let badScope = rejected { _ = try RecoveryProof(scope: random(16), db: db, recording: recording).unlock(first, code: code) }
-              try pass("wrong_recovery_code_scope_and_modified_copy_all_refused", badCode && badBlob && badScope)
-              let child = Process(), pipe = Pipe()
-              child.executableURL = URL(fileURLWithPath: args[0]).standardizedFileURL
-              child.arguments = ["verify-second-process", root.path]; child.standardInput = pipe
-              try child.run()
-              try pipe.fileHandleForWriting.write(contentsOf: code + scope) // Generated synthetic values, never argv, log or disk.
-              try pipe.fileHandleForWriting.close()
-              child.waitUntilExit()
-              try pass("independent_process_completed", child.terminationStatus == 0)
-              let after = try [db, recording].map { try SHA256.hash(data: Data(contentsOf: $0)) }
-              try pass("encrypted_library_and_audio_bytes_unchanged_and_no_sidecars", before == after &&
-                       ["-wal", "-shm", "-journal"].allSatisfy { !fm.fileExists(atPath: db.path + $0) })
-              print("RECOVERY_PROOF no_keychain_api_other_than_random_generation_and_no_password_collection=true")
-          }
-
-          do { try run() } catch { print("RECOVERY_PROOF stopped_on_error=true"); exit(1) }
-          CEDAR_PROBE_SWIFT
-          cd "$pkg"
-          swift build -c release --product CedarRecoveryProof
-          path="$(swift build -c release --show-bin-path)/CedarRecoveryProof"
-          test -x "$path"
-          python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=35).returncode)' "$path" make-and-test "$work"
+          CEDAR_RECOVERY_AX
+          xcrun swiftc "$w/gui.swift" -framework AppKit -framework ApplicationServices -framework CoreGraphics -o "$w/recovery-gui"
+          cat > "$w/rehearse.py" <<'CEDAR_RECOVERY_DRIVER'
+          import base64, hashlib, os, pathlib, re, shutil, signal, subprocess, sys, time
+          
+          mode, stage = sys.argv[1:]
+          w = pathlib.Path(stage).resolve()
+          installed = w / 'installed' / 'CedarNotes.app'
+          rel = 'Contents/MacOS/CedarNotes'
+          binary = installed / rel
+          exact = w / 'candidate' / 'CedarNotes.app' / rel
+          old = w / 'original-seed.app'
+          fixture = w / 'seed' / 'db'
+          db = fixture / 'cedarnotes.sqlite'
+          copy = fixture / 'library-key-recovery.cedarkey'
+          audio = fixture / 'audio' / 'migration-fixture.wav'
+          private_log = pathlib.Path.home() / 'Library/Logs/CedarNotes/launch.log'
+          code = None
+          pid = None
+          baseline = None
+          
+          def run(args, data=None, timeout=7):
+              return subprocess.run([str(a) for a in args],input=data,capture_output=True,timeout=timeout)
+          
+          def mark(name, ok=True):
+              print('RECOVERY_GUI '+name+'='+str(bool(ok)).lower(),flush=True)
+              if not ok: raise SystemExit(1)
+          
+          def hashfile(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          
+          def pexact():
+              r=run(['/usr/bin/pgrep','-x','CedarNotes'])
+              ids=[int(x) for x in r.stdout.split() if x.isdigit()]
+              if len(ids)!=1:return None
+              actual=run(['/bin/ps','-p',ids[0],'-o','comm=']).stdout.decode(errors='replace').strip()
+              if actual and pathlib.Path(actual).resolve()==binary.resolve():return ids[0]
+              details=run(['/usr/sbin/lsof','-a','-p',ids[0],'-d','txt','-Fn'])
+              return ids[0] if 'n'+str(binary.resolve()) in details.stdout.decode(errors='replace').splitlines() else None
+          
+          def newlog():
+              global baseline
+              if private_log.is_symlink(): raise RuntimeError('unexpected log link')
+              baseline=(private_log.stat().st_ino, private_log.stat().st_size) if private_log.is_file() else (None,0)
+          
+          def current_log():
+              if private_log.is_symlink() or not private_log.is_file():return ''
+              with private_log.open('rb') as f:
+                  st=os.fstat(f.fileno())
+                  if baseline[0] not in (None, st.st_ino) or baseline[1]>st.st_size:return ''
+                  f.seek(baseline[1]);return f.read(128000).decode(errors='replace')
+          
+          def wait(condition, seconds=12):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  try:
+                      result=condition()
+                      if result:return result
+                  except (OSError, subprocess.TimeoutExpired):pass
+                  time.sleep(0.35)
+              return None
+          
+          def launch():
+              global pid
+              mark('no_prior_CedarNotes_process',run(['/usr/bin/pgrep','-x','CedarNotes']).returncode==1)
+              newlog()
+              ret=run(['/usr/bin/open','-n','-a',installed,'--env','CEDARNOTES_DB_DIR='+str(fixture)])
+              mark('normal_LaunchServices_start',ret.returncode==0)
+              pid=wait(pexact)
+              mark('exact_bundle_process_identified',pid is not None)
+          
+          def ax(action,*args,data=None):
+              if not pid or pexact()!=pid:return None
+              return run([w/'recovery-gui',action,pid,*args],data=data,timeout=8)
+          
+          def observes(key):
+              result=ax('observe')
+              return bool(result and result.returncode==0 and f'GUI {key}=true'.encode() in result.stdout.splitlines())
+          
+          def click(name):
+              ok=wait(lambda: (a:=ax('clickable',name)) and a.returncode==0,10)
+              if not ok:return False
+              result=ax('click',name)
+              return bool(result and result.returncode==0)
+          
+          def read_code():
+              result=ax('read-generated')
+              if result and result.returncode==0 and re.fullmatch(rb'[A-Za-z0-9+/]{43}=',result.stdout):
+                  return result.stdout
+              return None
+          
+          def enter(which, text):
+              result=ax('set-code',which,data=text)
+              return bool(result and result.returncode==0)
+          
+          def stop(force=False):
+              global pid
+              if not pid or pexact()!=pid: pid=None;return True
+              a=ax('quit')
+              gone=wait(lambda: pexact()!=pid,8)
+              if not gone and force and pexact()==pid:
+                  os.kill(pid,signal.SIGTERM)
+                  gone=wait(lambda: pexact()!=pid,6)
+              if gone: pid=None
+              return bool(gone)
+          
+          def shot(dest):
+              a=ax('window-id')
+              if not a or a.returncode or not a.stdout.strip().isdigit():return False
+              out=w/'visuals'/dest
+              r=run(['/usr/sbin/screencapture','-x','-l',int(a.stdout),out])
+              return r.returncode==0 and out.is_file() and out.stat().st_size>2048
+          
+          def replace():
+              if installed.exists():installed.rename(old)
+              r=run(['/usr/bin/ditto',w/'candidate'/'CedarNotes.app',installed],timeout=20)
+              mark('exact_retained_ARM_binary_placed_at_same_path',r.returncode==0 and hashfile(binary)==hashfile(exact) and
+                   run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0)
+          
+          try:
+              if mode=='prepared':
+                  launch()
+                  mark('seed_build_database_opened',wait(lambda:'Database init: open ok' in current_log(),15))
+                  mark('seed_existing_notes_in_actual_GUI',wait(lambda:observes('library_fixture_notes')))
+                  ax('resize')
+                  mark('backup_view_opened',click('backup'))
+                  mark('opt_in_setup_visible',wait(lambda:observes('setup_available')))
+                  mark('opt_in_setup_started',click('begin'))
+                  code=wait(read_code)
+                  mark('generated_test_only_code_observed_privately',code is not None)
+                  mark('cancellation_pressed_before_commit',click('cancel'))
+                  mark('cancellation_left_no_recovery_copy',not copy.exists())
+                  mark('second_opt_in_setup_started',click('begin'))
+                  code=wait(read_code)
+                  mark('new_test_only_code_observed_privately',code is not None)
+                  mark('confirmation_was_unavailable_until_code_entered',bool((a:=ax('clickable','enable')) and a.returncode!=0))
+                  mark('synthetic_code_entered_in_product_confirmation_field',enter('confirm',code))
+                  mark('explicit_enable_button_pressed',click('enable'))
+                  mark('recovery_copy_saved_by_actual_UI',wait(lambda:copy.is_file() and observes('recovery_enabled'),20))
+                  mark('seed_build_quit_gracefully',stop())
+                  before=[hashfile(p) for p in (db,copy,audio)]
+                  replace()
+                  launch()
+                  mark('exact_candidate_locked_GUI_has_no_library_or_capture_control',wait(lambda:observes('recovery_locked')) and not observes('library_fixture_notes') and not observes('capture_control_present'))
+                  mark('locked_app_window_captured_without_test_code',shot('recovery-locked.png'))
+                  incorrect=base64.b64encode(os.urandom(32))
+                  mark('incorrect_fixture_code_entered',enter('recovery-code',incorrect))
+                  mark('incorrect_code_submitted',click('unlock'))
+                  mark('incorrect_code_kept_library_locked',wait(lambda:observes('recovery_refused')) and observes('recovery_locked') and 'Database init: open ok' not in current_log())
+                  mark('locked_and_wrong_code_preserved_files',before==[hashfile(p) for p in (db,copy,audio)])
+                  mark('correct_fixture_code_entered',enter('recovery-code',code))
+                  mark('correct_code_submitted',click('unlock'))
+                  del code
+                  mark('exact_candidate_unlocked_by_recovery_and_rendered_original_notes',wait(lambda:'Library recovery: unlocked' in current_log() and observes('library_fixture_notes'),22))
+                  mark('recovery_launch_did_not_invoke_legacy_key_lookup_or_create','library key: lookup entered' not in current_log() and 'library key: add entered' not in current_log())
+                  mark('media_marker_and_recovery_copy_retained',before[1:]==[hashfile(p) for p in (copy,audio)])
+                  mark('stored_recording_preferences_retained',all(run(['/usr/bin/defaults','read','com.cedarnotes.app',k]).stdout.strip()==b'0' for k in ('autoDetect','askBeforeRecording')))
+                  mark('ready_app_window_captured_without_test_code',shot('recovery-ready.png'))
+                  mark('exact_candidate_quit_gracefully',stop())
+              elif mode=='unprepared':
+                  mark('exact_old_fixture_has_no_recovery_copy',not copy.exists())
+                  before=[hashfile(p) for p in (db,audio)]
+                  replace()
+                  launch()
+                  mark('legacy_existing_key_lookup_started',wait(lambda:'library key: lookup entered' in current_log(),16))
+                  mark('actual_startup_UI_stayed_in_waiting_or_unavailable_state',wait(lambda:observes('startup_waiting'),40))
+                  logs=current_log()
+                  mark('no_database_open_key_add_or_recovery_copy','Database init: open ok' not in logs and 'library key: add entered' not in logs and not copy.exists())
+                  mark('no_library_or_capture_controls_visible_in_failed_startup',not observes('library_fixture_notes') and not observes('capture_control_present'))
+                  mark('unprepared_original_database_and_media_bytes_unchanged',before==[hashfile(p) for p in (db,audio)])
+              else:raise SystemExit(2)
+          finally:
+              if pexact(): stop(force=True)
+              if old.exists():
+                  if installed.exists(): installed.rename(w/'candidate-after-rehearsal.app')
+                  old.rename(installed)
+                  mark('signed_seed_bundle_restored_and_matches_original_executable',run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0 and hashfile(binary)==(w/'seed-binary-sha').read_text().strip())
+          CEDAR_RECOVERY_DRIVER
+          python3 "$w/rehearse.py" "$SCENARIO" "$w"
+      - name: Retain only code-free synthetic CedarNotes windows
+        if: ${{ matrix.scenario == 'prepared' && steps.rehearsal.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: window-test-recovery-locked-ready-synthetic
+          path: |
+            ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-locked.png
+            ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-ready.png
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+      - name: Remove private throwaway runner files
+        if: ${{ always() }}
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/cedar-in-app-gui" "$RUNNER_TEMP/cedar-recovery-qa-zip"
