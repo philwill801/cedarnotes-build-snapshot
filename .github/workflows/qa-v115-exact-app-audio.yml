@@ -25,6 +25,23 @@ jobs:
           repository: philwill801/cedarnotes-build-snapshot
           run-id: '50226376608'
           path: ${{ runner.temp }}/cedar-audio-qa-zip
+      - name: Verify exact retained installer bytes before copying
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          archive="$RUNNER_TEMP/cedar-audio-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip"
+          test -f "$archive" && test ! -L "$archive"
+          printf '%s  %s\n' ea06a5353b892c89ee9f1834db8942f0c5cbb49faec906e2679e3d509f4c3fcc "$archive" | shasum -a 256 -c -
+      - name: Retain the same pinned QA installer for 14 days without a release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cedarnotes-v1.1.5-universal-QA-ONLY-retained
+          path: ${{ runner.temp }}/cedar-audio-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
       - name: exercise only the file panel and synthetic import in the verified app
         shell: bash
         run: |
@@ -38,8 +55,7 @@ jobs:
           w="$RUNNER_TEMP/cedar-audio-qa"
           mkdir -m 700 "$w"
           archive="$RUNNER_TEMP/cedar-audio-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip"
-          if ! [[ -f "$archive" && ! -L "$archive" ]]; then echo "AUDIO_APP_GUI expected_archive_found=false"; exit 1; fi
-          echo "AUDIO_APP_GUI expected_archive_found=true"
+          test -f "$archive" && test ! -L "$archive"
           printf '%s  %s\n' ea06a5353b892c89ee9f1834db8942f0c5cbb49faec906e2679e3d509f4c3fcc "$archive" | shasum -a 256 -c -
           ditto -x -k "$archive" "$w"
           app="$w/CedarNotes.app"
@@ -48,7 +64,6 @@ jobs:
           codesign -d -r- "$app" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.5
           printf '%s  %s\n' 759e7a99e02807fa87066667d93c25d477e69bc638b8ee37715ce3f7e0e62a0e "$bin" | shasum -a 256 -c -
-          echo "AUDIO_APP_GUI exact_archive_and_signature_verified=true"
           defaults write com.cedarnotes.app autoDetect -bool false
           defaults write com.cedarnotes.app cedarnotes.entities.v2 -bool true
           cat > "$w/gui-probe.swift" <<'SWIFT_QA'
@@ -59,7 +74,7 @@ jobs:
 
           let args = CommandLine.arguments
           let env = ProcessInfo.processInfo.environment
-          let allowed = Set(["import-audio", "panel", "goto", "fill-folder", "select-wave", "open-file", "observe", "expand-recording", "play-recording", "window-id", "quit"])
+          let allowed = Set(["import-audio", "panel", "desktop", "select-wave", "wave-visible", "open-file", "observe", "expand-recording", "play-recording", "window-id", "quit"])
           guard args.count == 3, allowed.contains(args[1]), let pid = pid_t(args[2]), pid > 1,
                 env["GITHUB_ACTIONS"] == "true", env["RUNNER_ENVIRONMENT"] == "github-hosted", AXIsProcessTrusted(),
                 let tmp = env["RUNNER_TEMP"], let process = NSRunningApplication(processIdentifier: pid),
@@ -103,26 +118,15 @@ jobs:
               guard main.count == 1, let pick=button(appTree,by:"Import audio") else { exit(4) }
               _ = AXUIElementPerformAction(pick,kAXPressAction as CFString)
           case "panel": exit(panelVisible ? 0 : 4)
-          case "goto":
-              guard panelVisible else { exit(4) }
-              _ = process.activate(options:[.activateIgnoringOtherApps])
-              guard post(5,[.maskCommand,.maskShift]) else { exit(5) }
-          case "fill-folder":
-              guard let focused=v(app,kAXFocusedUIElementAttribute), CFGetTypeID(focused)==AXUIElementGetTypeID() else { exit(4) }
-              let field=focused as! AXUIElement
-              guard role(field)==kAXTextFieldRole || role(field)=="AXComboBox", s(field,kAXSubroleAttribute) != "AXSecureTextField",
-                    tree.contains(where:{ strings($0).contains(where:{ $0.localizedCaseInsensitiveContains("go to folder") }) })
-                    || strings(field).contains(where:{ $0.localizedCaseInsensitiveContains("go to folder") }) else { exit(4) }
-              let folder=URL(fileURLWithPath:tmp).appendingPathComponent("cedar-audio-qa/input",isDirectory:true).resolvingSymlinksInPath().path
-              guard FileManager.default.fileExists(atPath:folder+"/CedarNotes QA Wave.wav"),post(0,[.maskCommand]) else { exit(5) }
-              let chars=Array(folder.utf16)
-              guard let d=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),let u=CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { exit(5) }
-              d.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars);u.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
-              d.postToPid(pid);u.postToPid(pid);Thread.sleep(forTimeInterval:0.45)
-              guard post(36) else { exit(5) }
+          case "desktop":
+              guard panelVisible,FileManager.default.fileExists(atPath:NSHomeDirectory()+"/Desktop/CedarNotes QA Wave.wav"),
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+                    post(2,[.maskCommand,.maskShift]) else { exit(4) }
+          case "wave-visible":
+              exit(panelVisible && tree.contains(where:{ strings($0).contains(where:{ $0=="CedarNotes QA Wave.wav" || $0=="CedarNotes QA Wave" }) }) ? 0 : 4)
           case "select-wave":
               guard panelVisible else { exit(4) }
-              let file=tree.filter { strings($0).contains("CedarNotes QA Wave.wav") }
+              let file=tree.filter { strings($0).contains(where:{ $0=="CedarNotes QA Wave.wav" || $0=="CedarNotes QA Wave" }) }
               guard let row=file.first(where:{ role($0)==kAXRowRole || role($0)==kAXCellRole }) ?? file.first else { exit(4) }
               var n=row
               for _ in 0..<3 {
@@ -133,7 +137,7 @@ jobs:
               }
               exit(5)
           case "open-file":
-              guard panelVisible, tree.contains(where:{ strings($0).contains("CedarNotes QA Wave.wav") }),let open=button(tree,by:"Open") else { exit(4) }
+              guard panelVisible, tree.contains(where:{ strings($0).contains(where:{ $0=="CedarNotes QA Wave.wav" || $0=="CedarNotes QA Wave" }) }),let open=button(tree,by:"Open") else { exit(4) }
               _ = AXUIElementPerformAction(open,kAXPressAction as CFString)
           case "observe":
               let ui = appTree.filter { role($0)==kAXStaticTextRole }.flatMap(strings).joined(separator:" ").lowercased()
@@ -169,7 +173,7 @@ jobs:
           app=w/'CedarNotes.app'
           exe=app/'Contents/MacOS/CedarNotes'
           fixture=w/'library'
-          source=w/'input'/'CedarNotes QA Wave.wav'
+          source=pathlib.Path.home()/'Desktop'/'CedarNotes QA Wave.wav'
           pid=None
 
           def run(*argv,timeout=5):
@@ -213,22 +217,25 @@ jobs:
               return (p.is_file() and not p.is_symlink() and bool(re.fullmatch(r'meeting-[0-9]+\.wav\.enc',p.name)) and
                       p.stat().st_size in range(247000,265000) and p.read_bytes()[:4]!=b'RIFF' and p.stat().st_mode & 0o077 == 0)
 
-          source.parent.mkdir(mode=0o700)
+          source.parent.mkdir(mode=0o700,exist_ok=True)
+          assert source.parent.resolve() == pathlib.Path.home().resolve()/'Desktop'
           fixture.mkdir(mode=0o700)
-          with wave.open(str(source),'wb') as f:
+          with source.open('xb') as raw, wave.open(raw,'wb') as f:
               f.setparams((2,2,48000,0,'NONE','not compressed'))
               f.writeframes(b''.join(struct.pack('<hh',int(10000*math.sin(i*2*math.pi*440/48000)),int(8500*math.sin(i*2*math.pi*560/48000))) for i in range(384000)))
           original=hashlib.sha256(source.read_bytes()).hexdigest()
           try:
               mark('no_prior_app_process',run('/usr/bin/pgrep','-x','CedarNotes').returncode==1)
+              mark('file_picker_directory_pref_seeded',run('/usr/bin/defaults','write','com.cedarnotes.app','NSNavLastRootDirectory','-string',str(source.parent)).returncode==0)
               mark('exact_app_launch_requested',run('/usr/bin/open','-n','-a',app,'--env','CEDARNOTES_DB_DIR='+str(fixture)).returncode==0)
               pid=until(exact_pid,10)
               mark('exact_app_process_identified',pid)
               mark('isolated_library_ready',until(lambda:(fixture/'cedarnotes.sqlite').is_file(),12))
               mark('import_action_from_app_selected',until(lambda:ax('import-audio'),10))
               mark('native_audio_import_panel_visible',until(lambda:ax('panel'),10))
-              mark('navigate_to_synthetic_folder',ax('goto'))
-              mark('synthetic_folder_requested',until(lambda:ax('fill-folder'),7))
+              if not until(lambda:ax('wave-visible'),4):
+                  mark('navigate_to_runner_desktop',ax('desktop'))
+              mark('synthetic_wave_visible_in_native_panel',until(lambda:ax('wave-visible'),8))
               mark('synthetic_audio_selected',until(lambda:ax('select-wave'),9))
               mark('synthetic_audio_open_confirmed',until(lambda:ax('open-file'),7))
               mark('one_private_ciphertext_chunk_written',until(stored_audio,18))
@@ -254,6 +261,7 @@ jobs:
               if pid and pid==exact_pid():
                   ax('quit')
                   if not until(lambda:exact_pid()!=pid,7) and pid==exact_pid():os.kill(pid,signal.SIGTERM)
+              source.unlink(missing_ok=True)
           PY_QA
           python3 "$w/driver.py"
       - name: Retain only the synthetic note window
