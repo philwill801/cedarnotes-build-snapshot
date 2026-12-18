@@ -157,10 +157,10 @@ jobs:
           +            self.reloadMeetings()
                    }
                }
- 
+           
           @@ -336,7 +394,7 @@ final class AppState: ObservableObject {
                // MARK: - Recording control
- 
+           
                func startPhoneRecording() {
           -        guard case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
           +        guard startupLibraryReady, case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
@@ -168,7 +168,7 @@ jobs:
                        statusLine = "Speakerphone recording was not started: the encryption key is unavailable."
                        return
           @@ -380,7 +438,7 @@ final class AppState: ObservableObject {
- 
+           
                /// Start recording. `manual` means the user clicked start; auto-detect will not stop it.
                func startRecording(appName: String, manual: Bool, resumeMeetingId: Int64? = nil) {
           -        guard case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
@@ -178,7 +178,7 @@ jobs:
                        statusLine = "Start a new speakerphone recording to capture another call."
           @@ -813,7 +871,7 @@ final class AppState: ObservableObject {
                }
- 
+           
                var canBackUpLibrary: Bool {
           -        recording == .idle && !finishingCapture && !libraryBackupInProgress && workingOnMeeting.isEmpty
           +        startupLibraryReady && recording == .idle && !finishingCapture && !libraryBackupInProgress && workingOnMeeting.isEmpty
@@ -187,7 +187,7 @@ jobs:
                    guard canBackUpLibrary else { return false }
           @@ -823,7 +881,7 @@ final class AppState: ObservableObject {
                func releaseLibraryBackupLock() { libraryBackupInProgress = false }
- 
+           
                func importAudio(_ url: URL) {
           -        guard recording == .idle, !finishingCapture, !libraryBackupInProgress else {
           +        guard startupLibraryReady, recording == .idle, !finishingCapture, !libraryBackupInProgress else {
@@ -199,7 +199,7 @@ jobs:
           --- a/Sources/CedarNotes/CedarNotesApp.swift
           +++ b/Sources/CedarNotes/CedarNotesApp.swift
           @@ -8,6 +8,7 @@ struct CedarNotesApp: App {
- 
+           
                @MainActor init() {
                    LaunchLog.log("app init")
           +        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
@@ -258,7 +258,7 @@ jobs:
           @@ -94,6 +96,80 @@ struct BackupRouteView: View {
                }
            }
- 
+           
           +/// Separate from portable backups: this keeps an existing library unlockable
           +/// when a changed build no longer matches its old macOS Keychain partition.
           +@MainActor
@@ -465,13 +465,13 @@ jobs:
            import CSQLCipher
            import CryptoKit
           +import Security
- 
+           
            /// Headless runtime verification modes, used by CI:
            ///   CedarNotes --selftest <fixturesDir> <workDir>   import -> SQLite -> export + permission probes
           @@ -404,6 +405,79 @@ enum SelfTest {
                        sqlite3_exec(h, "SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK
                    }
- 
+           
           +        // Pure policy checks: errors never create or replace a real item.
           +        do {
           +            typealias Policy = LibraryKeyResolution
@@ -577,7 +577,7 @@ jobs:
                private var db: OpaquePointer?
           +    private var openedEncryptionKey: [UInt8]?
           +    var isOpen: Bool { db != nil }
- 
+           
                private init() {
                    LaunchLog.log("Database init: open")
                    let dir = Database.storageDirectory()
@@ -624,7 +624,7 @@ jobs:
                    migrate()
                    LaunchLog.log("Database init: open ok")
                }
- 
+           
           +    /// Reads the key already verified by this live database, never prompts or generates a key.
           +    func stageRecoverySnapshot(to destination: URL) throws -> [UInt8] {
           +        guard let key = openedEncryptionKey else { throw LibraryRecovery.Failure.invalid }
@@ -701,7 +701,7 @@ jobs:
           @@ -9,25 +9,69 @@ enum DatabaseKey {
                private static let service = "com.cedarbench.cedarnotes.dbkey"
                private static let account = "database"
- 
+           
           -    /// The raw 32-byte key, or nil when the Keychain refuses.
           +    private static let sessionLock = NSLock()
           +    private static var verifiedSessionKey: [UInt8]?
@@ -784,7 +784,7 @@ jobs:
           +                return SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess ? key : nil
           +            }, insert: addOnly)
                }
- 
+           
                static func addRestoreKeyIfAbsent(_ key: [UInt8]) -> Bool {
           diff --git a/Sources/CedarNotes/Store/LibraryKeyResolution.swift b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
           new file mode 100644
@@ -862,7 +862,7 @@ jobs:
           @@ -2,6 +2,51 @@ import SwiftUI
            import UniformTypeIdentifiers
            import AppKit
- 
+           
           +/// Do not instantiate database-backed views until the background warmup finishes.
           +struct LibraryStartupView: View {
           +    @EnvironmentObject private var state: AppState
@@ -944,7 +944,7 @@ jobs:
           +                        .fixedSize(horizontal: true, vertical: false)
                            }
           -                Spacer(minLength: 8)
- 
+           
           -                if meeting.status == "recording" {
           -                    StatusPill(text: "Recording", color: .red, pulsing: true)
           -                } else if processing {
@@ -990,7 +990,7 @@ jobs:
           +        .padding(.horizontal, 20)
           +        .padding(.vertical, 14)
           +    }
- 
+           
           -                Button {
           -                    copyTranscript()
           -                } label: {
@@ -1015,7 +1015,7 @@ jobs:
           +            }
           +        }
           +    }
- 
+           
           -                Button(role: .destructive) {
           -                    CallEraser.confirmAndErase(meeting, state: state)
           -                } label: {
@@ -1030,7 +1030,7 @@ jobs:
           +        if !meeting.appName.isEmpty && meeting.appName != "Manual" { pieces.append(meeting.appName) }
           +        return pieces.joined(separator: " · ")
           +    }
- 
+           
           -                Menu {
           -                    Button("Summarize again") { state.summarize(meetingId: meeting.id) }
           -                    if SpeakerSplitter.isReady() {
@@ -1079,7 +1079,7 @@ jobs:
           +            .controlSize(.small)
           +            .help("Keep recording into this same note")
           +        }
- 
+           
           +        Button {
           +            copyTranscript()
           +        } label: {
@@ -1117,7 +1117,7 @@ jobs:
           -        .padding(.horizontal, 20)
           -        .padding(.vertical, 14)
                }
- 
+           
                /// Everything under the title row (notices, speakers, summary). It lives INSIDE
           diff --git a/Sources/CedarNotes/UI/MenuBarView.swift b/Sources/CedarNotes/UI/MenuBarView.swift
           index a54ca9b..a42f03e 100644
@@ -1151,7 +1151,7 @@ jobs:
           -        .disabled(state.recording == .starting)
           +        .disabled(!state.startupLibraryReady || state.recording == .starting)
                }
- 
+           
                private var buttonSymbol: String {
           CEDAR_RECOVERY_PATCH
           printf '%s  %s\n' ca6f2eab8d5ba51e7f5d28e27fcb720a3024de1acb65832dda43693e0d9bfb4f "$work/recovery-production-scope.patch" | shasum -a 256 -c -
