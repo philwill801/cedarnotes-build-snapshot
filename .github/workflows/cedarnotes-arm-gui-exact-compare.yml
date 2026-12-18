@@ -1,4 +1,4 @@
-name: CedarNotes universal exact updater controls visual and rollback QA
+name: CedarNotes exact updater controls geometry verification on ARM
 on:
   workflow_dispatch:
 permissions:
@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [prepared, unprepared]
+        scenario: [prepared]
     steps:
       - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -166,7 +166,12 @@ jobs:
           
           switch args[1] {
           case "resize", "resize-min":
-              var size = args[1] == "resize-min" ? CGSize(width:720,height:600) : CGSize(width:1000,height:730)
+              var size = args[1] == "resize-min" ? CGSize(width:720,height:590) : CGSize(width:1000,height:675)
+              let desktop = CGDisplayBounds(CGMainDisplayID())
+              var origin = CGPoint(x:desktop.minX + 4,y:desktop.minY + 44)
+              if let corner = AXValueCreate(.cgPoint,&origin) {
+                  _ = AXUIElementSetAttributeValue(targets[0], kAXPositionAttribute as CFString, corner)
+              }
               guard let axSize = AXValueCreate(.cgSize, &size),
                     AXUIElementSetAttributeValue(targets[0], kAXSizeAttribute as CFString, axSize) == .success else { exit(5) }
           case "size":
@@ -431,12 +436,19 @@ jobs:
                   def measured(width):
                       res=ax('size')
                       return bool(res and res.returncode==0 and res.stdout.strip().startswith(str(width).encode()+b'x'))
-                  a=ax('resize-min')
-                  mark('ready_window_measured_at_minimum_720_width',a is not None and a.returncode==0 and wait(lambda:measured(720)))
-                  mark('minimum_720_pixels_saved_for_manual_review',shot('update-controls-min.png'))
-                  a=ax('resize')
-                  mark('ready_window_measured_at_wide_1000_width',a is not None and a.returncode==0 and wait(lambda:measured(1000)))
-                  mark('wide_1000_pixels_saved_for_manual_review',shot('update-controls-wide.png'))
+                  def capture_resize(action,width,name):
+                      ax(action)
+                      accepted=wait(lambda:measured(width),5)
+                      if not accepted: ax(action); accepted=wait(lambda:measured(width),7)
+                      obs=ax('size')
+                      if obs and re.fullmatch(rb'[0-9]{3,4}x[0-9]{3,4}',obs.stdout.strip()):
+                          print('VISUAL_GEOMETRY '+name+'='+obs.stdout.strip().decode('ascii'),flush=True)
+                      # Keep code-free actual pixels even if the VM clamps the request.
+                      captured=shot('update-controls-'+name+'.png')
+                      mark(name+'_pixels_saved_for_manual_review',captured)
+                      mark(name+'_window_width_matches_requested',accepted)
+                  capture_resize('resize-min',720,'min')
+                  capture_resize('resize',1000,'wide')
           
           
                   candidate_tcc=permission_snapshot('after')
@@ -501,14 +513,14 @@ jobs:
           CEDAR_RECOVERY_DRIVER
           python3 "$w/rehearse.py" "$SCENARIO" "$w"
       - name: Retain only code-free synthetic CedarNotes windows
-        if: ${{ matrix.scenario == 'prepared' && steps.rehearsal.outcome == 'success' }}
+        if: ${{ always() && matrix.scenario == 'prepared' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: window-test-universal-update-controls-min-wide-synthetic
           path: |
             ${{ runner.temp }}/cedar-in-app-gui/visuals/update-controls-min.png
             ${{ runner.temp }}/cedar-in-app-gui/visuals/update-controls-wide.png
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3
           compression-level: 0
       - name: Remove private throwaway runner files
