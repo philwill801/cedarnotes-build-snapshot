@@ -1,0 +1,41 @@
+name: CedarNotes v1.1.5 QA-only exact installer retention
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/qa-v115-retain-exact.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  retain-zip:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Retrieve exact existing QA artifact, no rebuild
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: '17195806489'
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          repository: philwill801/cedarnotes-build-snapshot
+          run-id: '50226376608'
+          path: ${{ runner.temp }}/cedar-audio-qa-zip
+      - name: Verify exact retained installer bytes before copying
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          archive="$RUNNER_TEMP/cedar-audio-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip"
+          test -f "$archive" && test ! -L "$archive"
+          printf '%s  %s\n' ea06a5353b892c89ee9f1834db8942f0c5cbb49faec906e2679e3d509f4c3fcc "$archive" | shasum -a 256 -c -
+      - name: Retain the same pinned QA installer for 14 days without a release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cedarnotes-v1.1.5-universal-QA-ONLY-retained
+          path: ${{ runner.temp }}/cedar-audio-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
