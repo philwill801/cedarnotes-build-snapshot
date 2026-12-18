@@ -1,4 +1,4 @@
-name: CedarNotes startup-ready and long-call visual regression
+name: CedarNotes responsive call header native visual check
 on:
   workflow_dispatch:
 permissions:
@@ -626,6 +626,219 @@ jobs:
           printf '%s  %s\n' 1ee981cd00e8bf711c2a7dfc3f7a0d35a577499a4b1c6b258c017c9394d82fc5 "$work/fixture-3.patch" | shasum -a 256 -c -
           git apply --check "$work/fixture-3.patch"
           git apply "$work/fixture-3.patch"
+          cat > "$work/responsive-header.patch" <<'HEADER_VISUAL_PATCH'
+          diff --git a/Sources/CedarNotes/UI/MeetingDetailView.swift b/Sources/CedarNotes/UI/MeetingDetailView.swift
+          index dd500f2..9700144 100644
+          --- a/Sources/CedarNotes/UI/MeetingDetailView.swift
+          +++ b/Sources/CedarNotes/UI/MeetingDetailView.swift
+          @@ -176,98 +176,123 @@ struct MeetingDetailView: View {
+                           .keyboardShortcut(.escape, modifiers: [])
+                           .help("Back to the list of calls (Esc)")
+                       }
+          -            HStack(alignment: .top, spacing: 12) {
+          -                AppBubble(appName: meeting.appName, size: 40)
+          -                VStack(alignment: .leading, spacing: 3) {
+          -                    Text(meeting.title)
+          -                        .font(.title3.weight(.semibold))
+          -                        .lineLimit(2)
+          -                    HStack(spacing: 8) {
+          -                        Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
+          -                        if let duration = meeting.durationText {
+          -                            Text("· \(duration)")
+          -                        }
+          -                        if !meeting.appName.isEmpty && meeting.appName != "Manual" {
+          -                            Text("· \(meeting.appName)")
+          -                        }
+          -                    }
+          -                    .font(.caption)
+          -                    .foregroundStyle(.secondary)
+          +            ViewThatFits(in: .horizontal) {
+          +                HStack(alignment: .top, spacing: 12) {
+          +                    headerIdentity.fixedSize(horizontal: true, vertical: false)
+          +                    Spacer(minLength: 8)
+          +                    headerActions.labelStyle(.titleAndIcon)
+          +                        .fixedSize(horizontal: true, vertical: false)
+                           }
+          -                Spacer(minLength: 8)
+           
+          -                if meeting.status == "recording" {
+          -                    StatusPill(text: "Recording", color: .red, pulsing: true)
+          -                } else if processing {
+          -                    StatusPill(text: "Processing", color: CedarTheme.accent, pulsing: true)
+          -                }
+          -
+          -                if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName), let mins = meeting.durationMinutesForSplit, mins >= 10 {
+          -                    Menu {
+          -                        ForEach(SplitChoices.minutes(total: mins), id: \.self) { m in
+          -                            Button("After \(m) min") {
+          -                                if let newId = Database.shared.splitMeeting(id: meeting.id, at: Double(m) * 60) {
+          -                                    state.reloadMeetings()
+          -                                    state.summarize(meetingId: meeting.id)
+          -                                    state.summarize(meetingId: newId)
+          -                                }
+          -                            }
+          -                        }
+          -                    } label: {
+          -                        Label("Split", systemImage: "scissors")
+          -                    }
+          -                    .controlSize(.small)
+          -                    .help("Two calls recorded as one? Split them at a time.")
+          -                }
+          -                if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName) {
+          -                    Button {
+          -                        state.startRecording(appName: meeting.appName, manual: true, resumeMeetingId: meeting.id)
+          -                    } label: {
+          -                        Label("Resume", systemImage: "record.circle")
+          +                VStack(alignment: .leading, spacing: 8) {
+          +                    headerIdentity
+          +                    ViewThatFits(in: .horizontal) {
+          +                        headerActions.labelStyle(.titleAndIcon)
+          +                            .fixedSize(horizontal: true, vertical: false)
+          +                        headerActions.labelStyle(.iconOnly)
+                               }
+          -                    .buttonStyle(.bordered)
+          -                    .controlSize(.small)
+          -                    .help("Keep recording into this same note")
+                           }
+          +            }
+          +            .frame(maxWidth: .infinity, alignment: .leading)
+          +        }
+          +        .padding(.horizontal, 20)
+          +        .padding(.vertical, 14)
+          +    }
+           
+          -                Button {
+          -                    copyTranscript()
+          -                } label: {
+          -                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+          -                }
+          -                .buttonStyle(.bordered)
+          -                .controlSize(.small)
+          -                .help("Copy the full transcript")
+          +    private var headerIdentity: some View {
+          +        HStack(alignment: .top, spacing: 12) {
+          +            AppBubble(appName: meeting.appName, size: 40)
+          +            VStack(alignment: .leading, spacing: 3) {
+          +                Text(meeting.title)
+          +                    .font(.title3.weight(.semibold))
+          +                    .lineLimit(2)
+          +                    .fixedSize(horizontal: false, vertical: true)
+          +                Text(headerMetadata)
+          +                    .font(.caption)
+          +                    .foregroundStyle(.secondary)
+          +                    .lineLimit(2)
+          +                    .fixedSize(horizontal: false, vertical: true)
+          +            }
+          +        }
+          +    }
+           
+          -                Button(role: .destructive) {
+          -                    CallEraser.confirmAndErase(meeting, state: state)
+          -                } label: {
+          -                    Label("Delete", systemImage: "trash")
+          -                }
+          -                .buttonStyle(.bordered)
+          -                .controlSize(.small)
+          -                .help("Delete this call forever: transcript, notes, summary and audio")
+          +    private var headerMetadata: String {
+          +        var pieces = [meeting.startedAt.formatted(date: .abbreviated, time: .shortened)]
+          +        if let duration = meeting.durationText { pieces.append(duration) }
+          +        if !meeting.appName.isEmpty && meeting.appName != "Manual" { pieces.append(meeting.appName) }
+          +        return pieces.joined(separator: " · ")
+          +    }
+           
+          -                Menu {
+          -                    Button("Summarize again") { state.summarize(meetingId: meeting.id) }
+          -                    if SpeakerSplitter.isReady() {
+          -                        Button("Split speakers again") { state.splitSpeakers(meetingId: meeting.id) }
+          +    private var headerActions: some View {
+          +        HStack(spacing: 8) {
+          +        if meeting.status == "recording" {
+          +            StatusPill(text: "Recording", color: .red, pulsing: true)
+          +        } else if processing {
+          +            StatusPill(text: "Processing", color: CedarTheme.accent, pulsing: true)
+          +        }
+          +
+          +        if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName), let mins = meeting.durationMinutesForSplit, mins >= 10 {
+          +            Menu {
+          +                ForEach(SplitChoices.minutes(total: mins), id: \.self) { m in
+          +                    Button("After \(m) min") {
+          +                        if let newId = Database.shared.splitMeeting(id: meeting.id, at: Double(m) * 60) {
+          +                            state.reloadMeetings()
+          +                            state.summarize(meetingId: meeting.id)
+          +                            state.summarize(meetingId: newId)
+          +                        }
+                               }
+          -                    Divider()
+          -                    Button("Move to Trash", role: .destructive) { state.delete(meetingId: meeting.id) }
+          -                    Button("Delete forever…", role: .destructive) { CallEraser.confirmAndErase(meeting, state: state) }
+          -                } label: {
+          -                    Image(systemName: "ellipsis.circle")
+          -                        .font(.system(size: 17))
+                           }
+          -                .menuStyle(.borderlessButton)
+          -                .menuIndicator(.hidden)
+          -                .frame(width: 24)
+          +            } label: {
+          +                Label("Split", systemImage: "scissors")
+          +            }
+          +            .controlSize(.small)
+          +            .help("Two calls recorded as one? Split them at a time.")
+          +        }
+          +        if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName) {
+          +            Button {
+          +                state.startRecording(appName: meeting.appName, manual: true, resumeMeetingId: meeting.id)
+          +            } label: {
+          +                Label("Resume", systemImage: "record.circle")
+                       }
+          +            .buttonStyle(.bordered)
+          +            .controlSize(.small)
+          +            .help("Keep recording into this same note")
+          +        }
+           
+          +        Button {
+          +            copyTranscript()
+          +        } label: {
+          +            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+          +        }
+          +        .buttonStyle(.bordered)
+          +        .controlSize(.small)
+          +        .help("Copy the full transcript")
+          +
+          +        Button(role: .destructive) {
+          +            CallEraser.confirmAndErase(meeting, state: state)
+          +        } label: {
+          +            Label("Delete", systemImage: "trash")
+          +        }
+          +        .buttonStyle(.bordered)
+          +        .controlSize(.small)
+          +        .help("Delete this call forever: transcript, notes, summary and audio")
+          +
+          +        Menu {
+          +            Button("Summarize again") { state.summarize(meetingId: meeting.id) }
+          +            if SpeakerSplitter.isReady() {
+          +                Button("Split speakers again") { state.splitSpeakers(meetingId: meeting.id) }
+          +            }
+          +            Divider()
+          +            Button("Move to Trash", role: .destructive) { state.delete(meetingId: meeting.id) }
+          +            Button("Delete forever…", role: .destructive) { CallEraser.confirmAndErase(meeting, state: state) }
+          +        } label: {
+          +            Image(systemName: "ellipsis.circle")
+          +                .font(.system(size: 17))
+          +        }
+          +        .menuStyle(.borderlessButton)
+          +        .menuIndicator(.hidden)
+          +        .frame(width: 24)
+                   }
+          -        .padding(.horizontal, 20)
+          -        .padding(.vertical, 14)
+               }
+           
+               /// Everything under the title row (notices, speakers, summary). It lives INSIDE
+          HEADER_VISUAL_PATCH
+          printf '%s  %s\n' ad1070f2c2a5aaa20aa897d71ddfeacf728bbad9d8115b1ea7d4dda624f2a934 "$work/responsive-header.patch" | shasum -a 256 -c -
+          git apply --check "$work/responsive-header.patch"
+          git apply "$work/responsive-header.patch"
           cat > "$work/main.swift" <<'SWIFT_FIXTURE'
           precondition(LibraryStartupPhase.opening.deadlineElapsed() == .waiting)
           precondition(LibraryStartupPhase.waiting.deadlineElapsed() == .waiting)
@@ -697,7 +910,7 @@ jobs:
       - name: Retain only synthetic ready and long-call screenshots
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: window-test-ready-long-call-synthetic-screenshots
+          name: window-test-responsive-header-synthetic-screenshots
           path: ${{ runner.temp }}/cedarnotes-ready-visual-pngs/ready-long-call-*.png
           if-no-files-found: error
           retention-days: 3
