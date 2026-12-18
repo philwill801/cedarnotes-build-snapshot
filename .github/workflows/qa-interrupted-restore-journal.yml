@@ -1,0 +1,106 @@
+name: CedarNotes interrupted fresh restore fixtures
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cedar-interrupted-fresh-restore-fixtures
+  cancel-in-progress: false
+jobs:
+  restore-journal-fixtures:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Run restore with fake key store, abrupt exits and synthetic files
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone -q --depth 1 --branch v1.1.4 https://github.com/philwill801/cedarnotes.git candidate
+          cd candidate
+          test "$(git rev-parse HEAD)" = 797b8bf8ef90ba8f8b8387d0f0d85f9c2c54744b
+          base64 --decode <<'PATCH_B64' | gzip -dc > next.patch
+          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
+          PATCH_B64
+          echo 'b338f5119b5ebc9923cab8425be9910942773c1ad7356f133f629689116f5789  next.patch' | sha256sum -c --strict
+          git apply --check next.patch
+          git apply next.patch
+          git diff --check
+          base64 --decode <<'FIXTURE_B64' | gzip -dc > "$RUNNER_TEMP/main.swift"
+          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
+          FIXTURE_B64
+          printf '%s  %s\n' '845a5d7ecaeba84364ce3bcda826f015ca1724f7f0209d4892285671b804225a' "$RUNNER_TEMP/main.swift" | sha256sum -c --strict
+          d=Sources/CedarNotes/Features/Backup
+          swiftc -frontend -parse "$d/BackupContents.swift" "$d/FreshRestoreJournal.swift" "$d/FreshLibraryRestore.swift" "$d/BackupViews.swift" Sources/CedarNotes/AppState.swift Sources/CedarNotes/Store/Database.swift
+          swiftc -warnings-as-errors "$d/BackupContents.swift" "$d/FreshRestoreJournal.swift" "$d/FreshLibraryRestore.swift" "$RUNNER_TEMP/main.swift" -o "$RUNNER_TEMP/restore-check"
+          "$RUNNER_TEMP/restore-check"
