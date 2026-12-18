@@ -209,6 +209,133 @@ jobs:
             log_inode=$(stat -f %i "$launchlog")
             log_size=$(stat -f %z "$launchlog")
           fi
+          cat > "$work/security-window-probe.swift" <<'SWIFT_SECURITY_PROBE'
+          import AppKit
+          import ApplicationServices
+          import CoreGraphics
+          import Foundation
+          import Darwin
+          import Vision
+
+          struct SecurityWindow {
+              let id: CGWindowID
+              let process: pid_t
+          }
+
+          // No privilege elevation, AX prompting, authentication, or window action.
+          // Only authenticated macOS system processes are eligible for inspection.
+          func systemSecurityWindows() -> [SecurityWindow] {
+              guard let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+              let systemHosts: Set<String> = ["securityagent", "securityagenthelper", "coreauthui", "coreautha", "authorizationhost", "usernotificationcenter", "securityd", "localauthenticationremoteservice"]
+              return all.compactMap { row in
+                  guard let owner = row[kCGWindowOwnerName as String] as? String,
+                        let number = row[kCGWindowNumber as String] as? NSNumber,
+                        let pid = row[kCGWindowOwnerPID as String] as? NSNumber else { return nil }
+                  let process = pid_t(pid.int32Value)
+                  let app = NSRunningApplication(processIdentifier: process)
+                  var buffer = [CChar](repeating: 0, count: 4096)
+                  let pathLength = buffer.withUnsafeMutableBufferPointer { proc_pidpath(process, $0.baseAddress, UInt32($0.count)) }
+                  let executable = pathLength > 0 ? URL(fileURLWithPath: String(cString: buffer)) : nil
+                  guard let url = app?.bundleURL ?? app?.executableURL ?? executable else { return nil }
+                  let path = url.resolvingSymlinksInPath().path
+                  guard path.hasPrefix("/System/Library/") || path.hasPrefix("/System/Cryptexes/OS/System/Library/") else { return nil }
+                  let names = [owner, url.deletingPathExtension().lastPathComponent, app?.bundleIdentifier?.split(separator: ".").last.map(String.init) ?? ""]
+                  guard names.contains(where: { systemHosts.contains($0.lowercased()) }) else { return nil }
+                  return SecurityWindow(id: number.uint32Value, process: pid_t(pid.int32Value))
+              }
+          }
+
+          func attribute(_ node: AXUIElement, _ attr: String) -> CFTypeRef? {
+              var output: CFTypeRef?
+              return AXUIElementCopyAttributeValue(node, attr as CFString, &output) == .success ? output : nil
+          }
+
+          func readableAXText(_ pid: pid_t) -> [String] {
+              let app = AXUIElementCreateApplication(pid)
+              AXUIElementSetMessagingTimeout(app, 0.15)
+              guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
+              var todo = windows
+              var seen = 0
+              var result: [String] = []
+              while let node = todo.popLast(), seen < 32 {
+                  seen += 1
+                  let role = attribute(node, kAXRoleAttribute) as? String ?? ""
+                  if [kAXWindowRole, kAXButtonRole, kAXStaticTextRole].contains(role) {
+                      if let label = attribute(node, kAXTitleAttribute) as? String { result.append(label) }
+                      if let label = attribute(node, kAXDescriptionAttribute) as? String { result.append(label) }
+                      // Never read field values. This is exclusively an AXStaticText label.
+                      if role == kAXStaticTextRole, let label = attribute(node, kAXValueAttribute) as? String { result.append(label) }
+                  }
+                  if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
+                      todo.append(contentsOf: children.prefix(16))
+                  }
+              }
+              return result
+          }
+
+          func privateOCR(_ id: CGWindowID, in work: URL) -> [String] {
+              let png = work.appendingPathComponent("security-dialog-private-\(id).png")
+              defer { try? FileManager.default.removeItem(at: png) }
+              let p = Process()
+              p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+              p.arguments = ["-x", "-o", "-l", String(id), png.path]
+              p.standardOutput = FileHandle.nullDevice
+              p.standardError = FileHandle.nullDevice
+              do { try p.run() } catch { return [] }
+              let stop = Date().addingTimeInterval(2)
+              while p.isRunning && Date() < stop { Thread.sleep(forTimeInterval: 0.05) }
+              guard !p.isRunning else { p.terminate(); return [] }
+              guard p.terminationStatus == 0, FileManager.default.fileExists(atPath: png.path) else { return [] }
+              let request = VNRecognizeTextRequest()
+              request.recognitionLevel = .fast
+              request.usesLanguageCorrection = false
+              do {
+                  try VNImageRequestHandler(url: png, options: [:]).perform([request])
+                  return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+              } catch { return [] }
+          }
+
+          func asPrompt(_ text: [String]) -> (matches: Bool, oneTime: Bool) {
+              let lines = text.map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
+              let all = lines.joined(separator: " ")
+              let match = all.contains("cedarnotes") && all.contains("keychain") &&
+                  (all.contains("wants to") || all.contains("confidential") || all.contains("access")) &&
+                  (all.contains("deny") || all.contains("allow") || all.contains("don’t allow"))
+              return (match, match && (all.contains("allow once") || lines.contains("allow")))
+          }
+
+          guard CommandLine.arguments.count == 3 else { exit(2) }
+          let mode = CommandLine.arguments[1]
+          let target = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+          let baseline = target.appendingPathComponent("security-window-baseline.private")
+          if mode == "baseline" {
+              try systemSecurityWindows().map { String($0.id) }.joined(separator: "\n").write(to: baseline, atomically: true, encoding: .utf8)
+              exit(0)
+          }
+          guard mode == "observe" else { exit(2) }
+          let earlier = Set((try String(contentsOf: baseline, encoding: .utf8)).split(separator: "\n").compactMap { UInt32($0) })
+          let found = Array(systemSecurityWindows().filter { !earlier.contains($0.id) }.prefix(3))
+          let canAX = AXIsProcessTrusted()
+          let canScreen = CGPreflightScreenCaptureAccess()
+          var confirmed = false, allowOnce = false
+          for window in found {
+              let ax = asPrompt(canAX ? readableAXText(window.process) : [])
+              let ocr = asPrompt(!ax.matches && canScreen ? privateOCR(window.id, in: target) : [])
+              confirmed = confirmed || ax.matches || ocr.matches
+              allowOnce = allowOnce || ax.oneTime || ocr.oneTime
+          }
+          print("SECURITY_PROBE visible_new_apple_security_window=\(!found.isEmpty)")
+          print("SECURITY_PROBE existing_ax_access=\(canAX)")
+          print("SECURITY_PROBE existing_capture_access=\(canScreen)")
+          print("SECURITY_PROBE cedarnotes_keychain_consent_text_confirmed=\(confirmed)")
+          print("SECURITY_PROBE one_time_allow_choice_confirmed=\(allowOnce)")
+          SWIFT_SECURITY_PROBE
+          if ! xcrun swiftc "$work/security-window-probe.swift" -o "$work/security-window-probe" >"$work/security-probe-compile.log" 2>&1; then
+            echo 'FAIL: security-window helper did not compile. No raw compiler log copied.'
+            grep -E 'error: [A-Za-z][A-Za-z0-9_ ,()!?-]{1,135}$' "$work/security-probe-compile.log" | sed -E 's/^.* error: /Compiler: /' | head -6 || true
+            exit 1
+          fi
+          "$work/security-window-probe" baseline "$work"
           : >"$work/candidate-stdout.log"; : >"$work/candidate-stderr.log"
           /usr/bin/open -g -n -a "$installed" --env "CEDARNOTES_DB_DIR=$fixture" --stdout "$work/candidate-stdout.log" --stderr "$work/candidate-stderr.log" >"$work/launcher.log" 2>&1
           python3 - "$installed/$binary" "$fixture/cedarnotes.sqlite" "$work" "$before" "$launchlog" "$log_inode" "$log_size" <<'PY_CHECK'
@@ -258,11 +385,39 @@ jobs:
               else:
                   print('Duration sample available: false')
 
-          started=time.monotonic(); result=None; pid=None
+          def observe_windows():
+              try:
+                  run=subprocess.run([str(w/'security-window-probe'),'observe',str(w)],
+                                     capture_output=True,text=True,timeout=5)
+              except (OSError,subprocess.TimeoutExpired):
+                  print('SECURITY_PROBE observation_completed=false',flush=True); return
+              if run.returncode:
+                  print('SECURITY_PROBE observation_completed=false',flush=True);return
+              print('SECURITY_PROBE observation_completed=true',flush=True)
+              for line in run.stdout.splitlines():
+                  if re.fullmatch(r'SECURITY_PROBE (visible_new_apple_security_window|existing_ax_access|existing_capture_access|cedarnotes_keychain_consent_text_confirmed|one_time_allow_choice_confirmed)=(true|false)',line):
+                      print(line,flush=True)
+
+          def classify_unified_log():
+              predicate='process == "securityd" OR process == "SecurityAgent" OR process == "CoreAuthUI" OR process == "SecurityAgentHelper"'
+              try:
+                  run=subprocess.run(['/usr/bin/log','show','--style','compact','--last','1m','--predicate',predicate],
+                                     capture_output=True,text=True,timeout=5)
+              except (OSError,subprocess.TimeoutExpired):
+                  print('SECURITY_PROBE unified_log_read_completed=false',flush=True);return
+              print('SECURITY_PROBE unified_log_read_completed='+str(run.returncode==0).lower(),flush=True)
+              if run.returncode: return
+              lines=[z.lower() for z in run.stdout.splitlines() if 'cedarnotes' in z.lower()]
+              print('SECURITY_PROBE unified_log_cedarnotes_auth_ui_reference='+str(any('keychain' in z and ('prompt' in z or 'auth ui' in z or 'user interaction' in z) for z in lines)).lower(),flush=True)
+
+          started=time.monotonic(); result=None; pid=None; samples=0
           try:
               while time.monotonic()-started<25:
                   pid=proc() or pid
                   s=msg()
+                  elapsed=time.monotonic()-started
+                  if pid and 'library key: lookup entered' in s and samples < 2 and elapsed >= [4,14][samples]:
+                      observe_windows(); samples+=1
                   matches=re.findall(r'library key: lookup returned status (-?\d+)',s)
                   if pid and ((matches and matches[0]!='0') or ('Database init: open ok' in s)):
                       result=(matches[0] if matches else 'not-observed','Database init: open ok' in s,'library key: add entered' in s)
@@ -276,7 +431,9 @@ jobs:
                   for name, token in [('app init','app init'),('database start','Database init: open'),('existing key lookup start','library key: lookup entered'),('attempted key add','library key: add entered')]:
                       print('Observed '+name+':',str(token in last).lower())
                   p=proc()
-                  if p: stack_summary(p)
+                  if p:
+                      if not samples: observe_windows()
+                      classify_unified_log()
                   print('FAIL: no completed existing-key or DB-open result in the bounded normal-launch window'); raise SystemExit(1)
               status,db,write=result
               known={'0':'success','-128':'cancelled','-25291':'keychain-unavailable','-25293':'auth-failed','-25300':'item-not-found','-25308':'interaction-not-allowed'}
