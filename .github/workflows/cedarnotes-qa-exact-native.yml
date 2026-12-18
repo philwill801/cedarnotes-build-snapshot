@@ -1,304 +1,375 @@
-name: CedarNotes Keychain exact retained ARM QA
+name: CedarNotes exact v1.1.3 legacy updater and rollback rehearsal
 on:
   workflow_dispatch:
-    inputs:
-      arm_label:
-        description: Standard free Apple-silicon runner
-        required: true
-        type: choice
-        default: xcode-27
-        options:
-          - xcode-27
-          - macos-26
-          - macos-15
 permissions:
   actions: read
   contents: read
 jobs:
   arm:
-    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main' && contains(fromJSON('["xcode-27","macos-26","macos-15"]'), inputs.arm_label)
-    runs-on: ${{ inputs.arm_label }}
-    timeout-minutes: 12
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [unprepared]
     steps:
-      - name: Download the exact previously retained QA ZIP
+      - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          run-id: '50108068127'
-          artifact-ids: '17141926259'
+          run-id: '50211175428'
+          artifact-ids: '17188629523'
           merge-multiple: true
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/cedarnotes-pinned-qa
-      - name: Verify exact inner ZIP and signed arm64 bundle
+          path: ${{ runner.temp }}/cedar-recovery-qa-zip
+      - name: Verify signed ARM artifact and stage synthetic fixture
         shell: bash
         env:
-          PINNED_INNER_SHA: 348068940b235087cbdf5c38a3c249d26c1d756d7a1fc7f9da6ec887910e9ac0
-          PINNED_ARTIFACT_ID: '17141926259'
+          SCENARIO: ${{ matrix.scenario }}
+          PIN: '00467d4d43b9f6b8af0524ada8e1c98f640ce02e64979126b5b1894447ab90af'
         run: |
           set -euo pipefail
           umask 077
-          [[ "$PINNED_INNER_SHA" =~ ^[0-9a-f]{64}$ && "$PINNED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
           test "${GITHUB_ACTIONS:-}" = true
           test "${RUNNER_ENVIRONMENT:-}" = github-hosted
           test "$(uname -m)" = arm64
-          sw_vers -productVersion
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          mkdir -m 700 "$work"
-          zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
-          test -f "$zip" && test ! -L "$zip"
-          test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
-          printf '%s  %s\n' "$PINNED_INNER_SHA" "$zip" | shasum -a 256 -c -
-          printf '%s\n' 'PASS: one pinned downloaded ZIP matches its expected inner SHA-256 before app execution.'
-          binary=Contents/MacOS/CedarNotes
-          mkdir "$work/extracted"
-          ditto -x -k "$zip" "$work/extracted"
+          test "$(id -u)" = "$(stat -f %u /dev/console)"
+          test ! -e "$HOME/Library/Application Support/CedarNotes"
+          if /usr/bin/pgrep -x CedarNotes; then echo 'FAIL: unexpected prior CedarNotes process'; exit 1; fi
+          w="$RUNNER_TEMP/cedar-in-app-gui"
+          mkdir -m 700 -p "$w/candidate" "$w/installed" "$w/visuals"
+          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
+          test -f "$file" && test ! -L "$file"
+          test "$(find "$RUNNER_TEMP/cedar-recovery-qa-zip" -type f | wc -l | tr -d ' ')" = 1
+          [[ "$PIN" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$PIN" "$file" | shasum -a 256 -c -
+          ditto -x -k "$file" "$w/candidate"
+          app="$w/candidate/CedarNotes.app"
+          seed="$w/installed/CedarNotes.app"
+          exe=Contents/MacOS/CedarNotes
           verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
+            test "$(lipo -archs "$1/$exe")" = arm64
             codesign --verify --deep --strict "$1"
             codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           }
-          verify "$work/extracted/CedarNotes.app" 1.1.4
-          echo "PASS: exact, strictly signed arm64 candidate checks on this runner."
-      - name: Seed disposable library through exact old app
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
-          }
-          legacy="$work/legacy-v1.1.3.zip"
-          curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$legacy"
-          printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$legacy" | shasum -a 256 -c -
-          mkdir "$work/installed"
-          ditto -x -k "$legacy" "$work/installed"
-          installed="$work/installed/CedarNotes.app"
-          verify "$installed" 1.1.3
-          base="$work/public-fixture-base.tar.gz"
-          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$base"
-          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$base" | shasum -a 256 -c -
-          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
-          tar -xzf "$base" -C "$work" "$fixture_dir"
-          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=90).returncode)' "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
-            echo 'FAIL: v1.1.3 fixture seeding or self-test. Raw fixture logs were not published.'
-            exit 1
+          verify "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.4
+          printf '%s  %s\n' 6b3dfe21ec15afaad0e7763acf3977f671819d35d26f14004ffc2ba04a4b0282 "$app/$exe" | shasum -a 256 -c -
+          echo 'RECOVERY_GUI exact_retained_executable_hash_verified=true'
+          if [ "$SCENARIO" = prepared ]; then
+            ditto "$app" "$seed"
+            /usr/libexec/PlistBuddy -c 'Set CFBundleVersion 11499' "$seed/Contents/Info.plist"
+            codesign --force --deep --sign - -r='designated => identifier "com.cedarnotes.app"' "$seed"
+            verify "$seed"
+          else
+            old="$w/legacy-v113.zip"
+            curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$old"
+            printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$old" | shasum -a 256 -c -
+            ditto -x -k "$old" "$w/installed"
+            verify "$seed"
+            printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$seed/$exe" | shasum -a 256 -c -
           fi
-          export CEDARNOTES_DB_DIR="$work/seed/db"
-          mkdir -p "$CEDARNOTES_DB_DIR/audio"
-          printf '%s' 'synthetic recording marker' > "$CEDARNOTES_DB_DIR/audio/migration-fixture.wav"
+          seed_hash="$(codesign -dvvv "$seed" 2>&1 | sed -n 's/^CDHash=//p')"
+          exact_hash="$(codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')"
+          [[ "$seed_hash" =~ ^[a-f0-9]{40}$ && "$exact_hash" =~ ^[a-f0-9]{40}$ ]]
+          test "$seed_hash" != "$exact_hash"
+          echo 'RECOVERY_GUI different_seed_vs_retained_candidate_code_directory_hash=true'
+          shasum -a 256 "$seed/$exe" | awk '{print $1}' > "$w/seed-binary-sha"
+          fixture="$w/input.tgz"
+          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$fixture"
+          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$fixture" | shasum -a 256 -c -
+          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
+          tar -xzf "$fixture" -C "$w" "$fixture_dir"
           defaults write com.cedarnotes.app askBeforeRecording -bool false
           defaults write com.cedarnotes.app autoDetect -bool false
-          echo "PASS: exact v1.1.3 native self-test seeded the synthetic fixture and preferences."
-      - name: Place and verify exact candidate at same path
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
-          }
-          mv "$installed" "$work/rollback-v1.1.3.app"
-          ditto "$work/extracted/CedarNotes.app" "$installed"
-          verify "$installed" 1.1.4
-          cmp "$work/extracted/CedarNotes.app/$binary" "$installed/$binary"
-          echo "PASS: exact signed candidate placed at the original fixture path; executable bytes match."
-      - name: Run isolated candidate with bounded PID/launch/data diagnosis
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          export CEDARNOTES_DB_DIR="$work/seed/db"
-          rc=0
-          python3 - --seconds 45 --log "$work/candidate.log" --sample /usr/bin/sample --stack "$work/candidate.sample" -- "$installed/$binary" --migration-data-check <<'PY_WATCH' || rc=$?
-          #!/usr/bin/env python3
-          """Proposed hosted-runner diagnostic. No upload, raw console, database or stack output."""
-          import argparse
-          from pathlib import Path
-          import os
-          import signal
-          import subprocess
-          import sys
-
-          # Map only known, non-sensitive messages. Never echo arbitrary runner logs.
-          MILESTONES = (
-              ('app init', 'app-init'),
-              ('Database init: open', 'database-open-start'),
-              ('database key: load', 'keychain-read-start'),
-              ('database key: loaded existing', 'existing-key-found'),
-              ('database key: created and stored', 'new-key-created'),
-              ('refusing to open the database unencrypted', 'key-unavailable'),
-              ('Database init: open ok', 'database-open-finished'),
-              ('PASS: existing encrypted library and transcripts are readable', 'library-readback'),
-              ('PASS: recording file remains byte-for-byte intact', 'recording-marker-readback'),
-              ('PASS: recording preferences retained', 'preferences-readback'),
-          )
-          STACK = {'keychain-security': ('SecItemCopyMatching', 'SecItemUpdate', 'SecItemAdd'),
-                   'sqlite-cipher': ('sqlite3_step', 'sqlite3_exec', 'sqlcipher'),
-                   'appkit': ('NSApplication', 'NSEvent', 'NSAlert'),
-                   'swift-initialization': ('swift_once', 'onceToken')}
-
-          def summary(log, stack=None):
-              txt = log.read_text(errors='replace')
-              lines = txt.splitlines()
-              for token, label in MILESTONES:
-                  for line in lines:
-                      if token in line and (label!='keychain-read-start' or 'database key: loaded' not in line):
-                          print(f'DIAG: {label} observed', flush=True)
-                          break
-              if stack and stack.exists():
-                  s = stack.read_text(errors='replace')
-                  for label, tokens in STACK.items():
-                      if any(t in s for t in tokens): print(f'DIAG: sample contains {label} frames', flush=True)
-
-          def run(a):
-              with a.log.open('xb') as log:
-                  # Keep the inherited session; use a distinct group only for cleanup.
-                  # Compatibility branch is for this single-threaded CLI on Python 3.10.
-                  group = ({'process_group': 0} if sys.version_info >= (3, 11)
-                           else {'preexec_fn': os.setpgrp})
-                  p = subprocess.Popen(a.command, stdin=subprocess.DEVNULL, stdout=log, stderr=log, **group)
-                  print('DIAG: candidate PID created', flush=True)
-                  try:
-                      status = p.wait(timeout=a.seconds)
-                  except subprocess.TimeoutExpired:
-                      print('FAIL: candidate PID was still alive at its own deadline', flush=True)
-                      if a.sample and a.sample.exists():
-                          try:
-                              subprocess.run([str(a.sample), str(p.pid), '2', '10', '-file', str(a.stack)],
-                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL, timeout=6, check=False)
-                          except (subprocess.TimeoutExpired, OSError):
-                              print('DIAG: bounded native sample unavailable', flush=True)
-                      try:
-                          os.killpg(p.pid, signal.SIGTERM)
-                          p.wait(timeout=3)
-                      except ProcessLookupError:
-                          pass
-                      except subprocess.TimeoutExpired:
-                          try: os.killpg(p.pid, signal.SIGKILL)
-                          except ProcessLookupError: pass
-                          p.wait(timeout=3)
-                      summary(a.log, a.stack)
-                      return 124
-              print(f'DIAG: candidate PID exited with status {status}', flush=True)
-              summary(a.log)
-              return status if 0 <= status < 124 else 125
-
-          if __name__ == '__main__':
-              parser=argparse.ArgumentParser(description=__doc__)
-              parser.add_argument('--seconds',type=float,default=45)
-              parser.add_argument('--log',type=Path,required=True)
-              parser.add_argument('--sample',type=Path)
-              parser.add_argument('--stack',type=Path)
-              parser.add_argument('command',nargs='+')
-              args=parser.parse_args()
-              if args.sample and not args.stack:
-                  parser.error('--stack required when sampling')
-              raise SystemExit(run(args))
-          PY_WATCH
-          python3 - --log "$work/candidate.log" --status "$rc" <<'PY_ACCEPT'
-          #!/usr/bin/env python3
-          """Classify the patched CedarNotes readback using fixed, non-sensitive markers.
-
-          Reads only a private runner log. Does not run, sign, update or touch an app.
-          Pass the watcher's real process status. Exit 0 means only migration readback
-          passed, not LaunchServices, rollback, capture permissions or release readiness.
-          """
-          import argparse
-          import re
-          from pathlib import Path
-
-          EXPECTED = (
-              'PASS: existing encrypted library and transcripts are readable',
-              'PASS: recording file remains byte-for-byte intact',
-              'PASS: recording preferences retained',
-          )
-          LOOKUP = re.compile(r'CedarNotes: library key: lookup returned status (-?\d+)\s*$')
-          ERROR_NAMES = {0: 'success', -128: 'cancelled', -25291: 'keychain-unavailable',
-                         -25293: 'auth-failed', -25300: 'item-not-found',
-                         -25308: 'interaction-not-allowed', -34018: 'entitlement-error'}
-
-
-          def acceptance(lines, status):
-              lines = tuple(line.strip() for line in lines)
-              began = any(line.endswith('CedarNotes: library key: lookup entered') for line in lines)
-              results = [int(m[1]) for line in lines if (m := LOOKUP.search(line))]
-              add_attempt = any(line.endswith('CedarNotes: library key: add entered') for line in lines)
-              db_opened = any(line.endswith('CedarNotes: Database init: open ok') for line in lines)
-              fixture = tuple(item in lines for item in EXPECTED)
-              if not began:
-                  label = 'lookup-not-entered'
-              elif not results:
-                  label = 'lookup-entered-no-return'
-              else:
-                  label = 'lookup-returned-' + ERROR_NAMES.get(results[-1], 'other-error')
-              if add_attempt:
-                  label += '; unexpected-key-add-attempt'
-              if status != 0 or not began or results != [0] or add_attempt or not db_opened or not all(fixture):
-                  return False, label
-              return True, label
-
-
-          def main():
-              p = argparse.ArgumentParser(description=__doc__)
-              p.add_argument('--log', required=True, type=Path)
-              p.add_argument('--status', required=True, type=int)
-              a = p.parse_args()
-              with a.log.open(encoding='utf-8', errors='replace') as stream:
-                  ok, label = acceptance(stream, a.status)
-              print(('PASS' if ok else 'FAIL') + ': headless existing-key migration gate (' + label + ').')
-              return 0 if ok else 1
-
-
-          if __name__ == '__main__':
-              raise SystemExit(main())
-          PY_ACCEPT
-      - name: Back out old signed bundle even if candidate did not exit
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          if [ ! -d "$work/rollback-v1.1.3.app" ]; then
-            echo 'SKIP backout: previous bundle was not moved.'
-            exit 0
+          defaults write com.cedarnotes.app cedarnotes.entities.v2 -bool true
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=90).returncode)' "$seed/$exe" --selftest "$w/$fixture_dir" --selftest-work "$w/seed" >"$w/seed.private.log" 2>&1; then
+            echo 'FAIL: seed fixture did not complete, raw logs not published.'; exit 1
           fi
-          if [ -e "$installed" ]; then mv "$installed" "$work/moved-candidate.app"; fi
-          mv "$work/rollback-v1.1.3.app" "$installed"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
-          }
-          verify "$installed" 1.1.3
-          printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$installed/$binary" | shasum -a 256 -c -
-          echo 'PASS: exact old signed bundle restored at its original fixture path; rollback launch/library not tested.'
-      - name: Delete private synthetic logs and fixture on runner
-        if: ${{ always() }}
+          test -f "$w/seed/db/cedarnotes.sqlite" && test ! -L "$w/seed/db/cedarnotes.sqlite"
+          mkdir -m 700 -p "$w/seed/db/audio"
+          printf '%s' 'synthetic recording marker' > "$w/seed/db/audio/migration-fixture.wav"
+          echo 'RECOVERY_GUI four_note_synthetic_encrypted_fixture_seeded=true'
+      - id: rehearsal
+        name: Rehearse exact legacy install guard and synthetic GUI rollback with no TCC changes
         shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
         run: |
           set -euo pipefail
-          rm -rf -- "$RUNNER_TEMP/cedarnotes-exact-diag"
+          umask 077
+          w="$RUNNER_TEMP/cedar-in-app-gui"
+          cat > "$w/gui.swift" <<'CEDAR_RECOVERY_AX'
+          import AppKit
+          import ApplicationServices
+          import CoreGraphics
+          import Foundation
+          
+          func value(_ e: AXUIElement, _ k: String) -> CFTypeRef? {
+              var v: CFTypeRef?
+              return AXUIElementCopyAttributeValue(e, k as CFString, &v) == .success ? v : nil
+          }
+          func string(_ e: AXUIElement, _ k: String) -> String { value(e, k) as? String ?? "" }
+          func nodes(_ el: AXUIElement, _ max: Int) -> [AXUIElement] {
+              var queue = [el], result: [AXUIElement] = []
+              while !queue.isEmpty && result.count < max {
+                  let node = queue.removeFirst()
+                  result.append(node)
+                  if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                      queue.append(contentsOf: children.prefix(55))
+                  }
+              }
+              return result
+          }
+          func matches(_ node: AXUIElement, id: String, title: String?) -> Bool {
+              if string(node, kAXIdentifierAttribute) == id && !id.isEmpty { return true }
+              guard let title else { return false }
+              return [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,kAXPlaceholderValueAttribute].contains { string(node,$0) == title }
+          }
+          func readCode(_ e: AXUIElement) -> String? {
+              for k in [kAXValueAttribute,kAXTitleAttribute,kAXDescriptionAttribute] {
+                  let text = string(e,k).trimmingCharacters(in: .whitespacesAndNewlines)
+                  if text.utf8.count == 44, let b = Data(base64Encoded: text), b.count == 32, b.base64EncodedString() == text { return text }
+              }
+              return nil
+          }
+          
+          let args = CommandLine.arguments, env = ProcessInfo.processInfo.environment
+          let manager = NSWorkspace.shared
+          let keys = ["backup":("","Backup"), "begin":("libraryRecoveryBegin","Set up local recovery"),
+                      "enable":("libraryRecoveryEnable","Enable local recovery"), "unlock":("libraryRecoveryUnlock","Unlock library"),
+                      "cancel":("","Cancel")]
+          let fields = ["confirm":("libraryRecoveryConfirm","Re-enter the saved CedarNotes code"),
+                        "recovery-code":("libraryRecoveryCode","CedarNotes recovery code")]
+          guard args.count >= 3, let pid = pid_t(args[2]), pid > 1, env["GITHUB_ACTIONS"] == "true",
+                env["RUNNER_ENVIRONMENT"] == "github-hosted", let temporary = env["RUNNER_TEMP"], AXIsProcessTrusted(),
+                let process = NSRunningApplication(processIdentifier: pid),
+                let bundle = process.bundleURL, bundle.lastPathComponent == "CedarNotes.app",
+                bundle.resolvingSymlinksInPath().path.hasPrefix(URL(fileURLWithPath: temporary).resolvingSymlinksInPath().path + "/cedar-in-app-gui/") else { exit(2) }
+          let app = AXUIElementCreateApplication(pid)
+          AXUIElementSetMessagingTimeout(app, 0.15)
+          let windows = value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+          let targets = windows.filter { string($0,kAXTitleAttribute) == "CedarNotes" }
+          if args[1] == "quit" { exit(process.terminate() ? 0 : 3) }
+          guard targets.count == 1 else { exit(3) }
+          let tree = nodes(targets[0], 900)
+          func unique(_ role: String, _ id: String, _ title: String?) -> AXUIElement? {
+              let found = tree.filter { string($0,kAXRoleAttribute) == role && matches($0,id:id,title:title) }
+              return found.count == 1 ? found[0] : nil
+          }
+          
+          switch args[1] {
+          case "resize":
+              var size = CGSize(width: 1000, height: 730)
+              guard let axSize = AXValueCreate(.cgSize, &size),
+                    AXUIElementSetAttributeValue(targets[0], kAXSizeAttribute as CFString, axSize) == .success else { exit(5) }
+          case "observe":
+              let safeText = tree.filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }.flatMap { e in
+                  [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute].map { string(e,$0) }
+              }.joined(separator:" ").lowercased()
+              func emit(_ name: String, _ yes: Bool) { print("GUI \(name)=\(yes)") }
+              emit("recovery_locked", unique(kAXButtonRole,"libraryRecoveryUnlock","Unlock library") != nil)
+              emit("recovery_refused", safeText.contains("could not verify the code and encrypted library"))
+              emit("recovery_enabled", safeText.contains("local recovery enabled") || safeText.contains("a local recovery copy exists"))
+              emit("setup_available", unique(kAXButtonRole,"libraryRecoveryBegin","Set up local recovery") != nil)
+              emit("library_fixture_notes", safeText.contains("investor call with alpine ventures") && safeText.contains("team sync"))
+              emit("startup_waiting",safeText.contains("still waiting for the library") || safeText.contains("could not open your library"))
+              emit("capture_control_present",unique(kAXButtonRole,"","Record speakerphone") != nil)
+          case "click", "clickable":
+              guard args.count == 4, let pick = keys[args[3]], let node = unique(kAXButtonRole,pick.0,pick.1),
+                    (value(node,kAXEnabledAttribute) as? NSNumber)?.boolValue == true else { exit(4) }
+              if args[1] == "click" { guard AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else { exit(5) } }
+          case "read-generated":
+              guard unique(kAXButtonRole,"libraryRecoveryEnable","Enable local recovery") != nil else { exit(4) }
+              let explicit = tree.filter { string($0,kAXIdentifierAttribute) == "libraryRecoveryNewCode" }.compactMap(readCode)
+              let values = explicit.isEmpty ? tree.filter { string($0,kAXRoleAttribute) == kAXStaticTextRole }.compactMap(readCode) : explicit
+              guard Set(values).count == 1, let code = values.first else { exit(5) }
+              // The fixture driver pipes this test-only code in memory, never to logs or disk.
+              FileHandle.standardOutput.write(Data(code.utf8))
+          case "set-code":
+              guard args.count == 4, let pick = fields[args[3]], let node = unique(kAXTextFieldRole,pick.0,pick.1),
+                    string(node,kAXSubroleAttribute) == "AXSecureTextField" else { exit(4) }
+              let bytes = FileHandle.standardInput.readDataToEndOfFile()
+              guard bytes.count == 44, let text = String(data:bytes,encoding:.utf8),
+                    let decoded = Data(base64Encoded:text), decoded.count == 32, decoded.base64EncodedString() == text else { exit(4) }
+              guard AXUIElementSetAttributeValue(node,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success else { exit(5) }
+              if AXUIElementSetAttributeValue(node,kAXValueAttribute as CFString,text as CFString) != .success {
+                  // Fallback only for an already-focused CedarNotes product SecureField;
+                  // this is a synthetic recovery code, never a macOS credential dialog.
+                  guard (value(node,kAXFocusedAttribute) as? NSNumber)?.boolValue == true else { exit(5) }
+                  let chars = Array(text.utf16)
+                  guard let down = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),
+                        let up = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { exit(5) }
+                  down.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+                  up.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+                  down.postToPid(pid); up.postToPid(pid)
+              }
+          case "window-id":
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+              let own = list.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+                  ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 &&
+                  (($0[kCGWindowName as String] as? String) == "CedarNotes" ||
+                  (($0[kCGWindowBounds as String] as? [String: NSNumber])?["Width"]?.doubleValue ?? 0) >= 650) }
+              guard own.count == 1, let id = own[0][kCGWindowNumber as String] as? NSNumber else { exit(5) }
+              print(id.uint32Value)
+          default: exit(2)
+          }
+          CEDAR_RECOVERY_AX
+          xcrun swiftc "$w/gui.swift" -framework AppKit -framework ApplicationServices -framework CoreGraphics -o "$w/recovery-gui"
+          cat > "$w/rehearse.py" <<'CEDAR_RECOVERY_DRIVER'
+          import base64, hashlib, os, pathlib, re, shutil, signal, subprocess, sys, time
+          
+          mode, stage = sys.argv[1:]
+          w = pathlib.Path(stage).resolve()
+          installed = w / 'installed' / 'CedarNotes.app'
+          rel = 'Contents/MacOS/CedarNotes'
+          binary = installed / rel
+          exact = w / 'candidate' / 'CedarNotes.app' / rel
+          old = w / 'original-seed.app'
+          fixture = w / 'seed' / 'db'
+          db = fixture / 'cedarnotes.sqlite'
+          copy = fixture / 'library-key-recovery.cedarkey'
+          audio = fixture / 'audio' / 'migration-fixture.wav'
+          private_log = pathlib.Path.home() / 'Library/Logs/CedarNotes/launch.log'
+          code = None
+          pid = None
+          baseline = None
+          
+          def run(args, data=None, timeout=7):
+              return subprocess.run([str(a) for a in args],input=data,capture_output=True,timeout=timeout)
+          
+          def mark(name, ok=True):
+              print('RECOVERY_GUI '+name+'='+str(bool(ok)).lower(),flush=True)
+              if not ok: raise SystemExit(1)
+          
+          def hashfile(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+          
+          def pexact():
+              r=run(['/usr/bin/pgrep','-x','CedarNotes'])
+              ids=[int(x) for x in r.stdout.split() if x.isdigit()]
+              if len(ids)!=1:return None
+              actual=run(['/bin/ps','-p',ids[0],'-o','comm=']).stdout.decode(errors='replace').strip()
+              if actual and pathlib.Path(actual).resolve()==binary.resolve():return ids[0]
+              details=run(['/usr/sbin/lsof','-a','-p',ids[0],'-d','txt','-Fn'])
+              return ids[0] if 'n'+str(binary.resolve()) in details.stdout.decode(errors='replace').splitlines() else None
+          
+          def newlog():
+              global baseline
+              if private_log.is_symlink(): raise RuntimeError('unexpected log link')
+              baseline=(private_log.stat().st_ino, private_log.stat().st_size) if private_log.is_file() else (None,0)
+          
+          def current_log():
+              if private_log.is_symlink() or not private_log.is_file():return ''
+              with private_log.open('rb') as f:
+                  st=os.fstat(f.fileno())
+                  if baseline[0] not in (None, st.st_ino) or baseline[1]>st.st_size:return ''
+                  f.seek(baseline[1]);return f.read(128000).decode(errors='replace')
+          
+          def wait(condition, seconds=12):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  try:
+                      result=condition()
+                      if result:return result
+                  except (OSError, subprocess.TimeoutExpired):pass
+                  time.sleep(0.35)
+              return None
+          
+          def launch():
+              global pid
+              mark('no_prior_CedarNotes_process',run(['/usr/bin/pgrep','-x','CedarNotes']).returncode==1)
+              newlog()
+              ret=run(['/usr/bin/open','-n','-a',installed,'--env','CEDARNOTES_DB_DIR='+str(fixture)])
+              mark('normal_LaunchServices_start',ret.returncode==0)
+              pid=wait(pexact)
+              mark('exact_bundle_process_identified',pid is not None)
+          
+          def ax(action,*args,data=None):
+              if not pid or pexact()!=pid:return None
+              return run([w/'recovery-gui',action,pid,*args],data=data,timeout=8)
+          
+          def observes(key):
+              result=ax('observe')
+              return bool(result and result.returncode==0 and f'GUI {key}=true'.encode() in result.stdout.splitlines())
+          
+          def click(name):
+              ok=wait(lambda: (a:=ax('clickable',name)) and a.returncode==0,10)
+              if not ok:return False
+              result=ax('click',name)
+              return bool(result and result.returncode==0)
+          
+          def read_code():
+              result=ax('read-generated')
+              if result and result.returncode==0 and re.fullmatch(rb'[A-Za-z0-9+/]{43}=',result.stdout):
+                  return result.stdout
+              return None
+          
+          def enter(which, text):
+              result=ax('set-code',which,data=text)
+              return bool(result and result.returncode==0)
+          
+          def stop(force=False):
+              global pid
+              if not pid or pexact()!=pid: pid=None;return True
+              a=ax('quit')
+              gone=wait(lambda: pexact()!=pid,8)
+              if not gone and force and pexact()==pid:
+                  os.kill(pid,signal.SIGTERM)
+                  gone=wait(lambda: pexact()!=pid,6)
+              if gone: pid=None
+              return bool(gone)
+          
+          def shot(dest):
+              a=ax('window-id')
+              if not a or a.returncode or not a.stdout.strip().isdigit():return False
+              out=w/'visuals'/dest
+              r=run(['/usr/sbin/screencapture','-x','-l',int(a.stdout),out])
+              return r.returncode==0 and out.is_file() and out.stat().st_size>2048
+          
+          def replace():
+              if installed.exists():installed.rename(old)
+              r=run(['/usr/bin/ditto',w/'candidate'/'CedarNotes.app',installed],timeout=20)
+              mark('exact_retained_ARM_binary_placed_at_same_path',r.returncode==0 and hashfile(binary)==hashfile(exact) and
+                   run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0)
+          
+          try:
+              before=[hashfile(p) for p in (db,audio)]
+              mark('exact_v113_fixture_has_no_recovery_copy', not copy.exists())
+              mark('external_rollback_copy_saved_before_legacy_swap',run(['/usr/bin/ditto',installed,old],timeout=15).returncode==0)
+              pinned=w.parent/'cedar-recovery-qa-zip'/'cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip'
+              result=run([old/rel,'--updater-install-test',pinned,installed],timeout=60)
+              acceptable=(b'release zip unpacks with ditto',b'zip contains CedarNotes.app', b'bundle id is CedarNotes',b'new version is newer than the installed one',b'installed app is now the new version',b'old copy cleaned up')
+              mark('exact_v113_built_in_install_rehearsal_executed',result.returncode==0 and all(b'PASS: '+p in result.stdout for p in acceptable))
+              mark('legacy_swap_discarded_own_backup_before_candidate_launch',not pathlib.Path(str(installed)+'.old-update').exists())
+              mark('legacy_swap_left_database_and_audio_files_unchanged',before==[hashfile(p) for p in (db,audio)])
+              mark('installed_bundle_passed_strict_signature_after_legacy_resign',run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0)
+              identical=hashfile(binary)==hashfile(exact)
+              print('UPDATER_REHEARSAL installed_executable_identical_to_download='+str(identical).lower(),flush=True)
+              code=lambda p:re.search(rb'^CDHash=([0-9a-f]{40})$',run(['/usr/bin/codesign','-dvvv',p]).stderr,re.M)
+              x,y=code(installed),code(w/'candidate'/'CedarNotes.app')
+              mark('downloaded_and_installed_code_signature_hashes_read',bool(x and y))
+              print('UPDATER_REHEARSAL same_code_directory_hash_after_legacy_resign='+str(x.group(1)==y.group(1)).lower(),flush=True)
+              launch()
+              mark('post_swap_candidate_entered_legacy_key_lookup',wait(lambda:'library key: lookup entered' in current_log(),20))
+              mark('post_swap_unprepared_candidate_waiting_or_unavailable',wait(lambda:observes('startup_waiting'),40))
+              mark('post_swap_candidate_no_library_open_or_add_no_data_mutation','Database init: open ok' not in current_log() and 'library key: add entered' not in current_log() and before==[hashfile(p) for p in (db,audio)])
+              mark('stopped_test_candidate_without_system_dialog_actions',stop(force=True))
+              installed.rename(w/'candidate-after-legacy-rehearsal.app')
+              old.rename(installed)
+              mark('original_v113_bundle_restored_byte_for_byte',hashfile(binary)==(w/'seed-binary-sha').read_text().strip() and run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0)
+              launch()
+              mark('actual_old_v113_rollback_launch_opened_library',wait(lambda:'Database init: open ok' in current_log(),20))
+              mark('actual_old_v113_rollback_rendered_original_fixture_notes',wait(lambda:observes('library_fixture_notes'),14))
+              mark('actual_old_v113_rollback_preserved_audio_marker',hashfile(audio)==before[1])
+              mark('actual_old_v113_rollback_quit_gracefully',stop())
+          finally:
+              if pexact():stop(force=True)
+              if old.exists():
+                  if installed.exists():installed.rename(w/'candidate-after-legacy-rehearsal.app')
+                  old.rename(installed)
+          CEDAR_RECOVERY_DRIVER
+          python3 "$w/rehearse.py" "$SCENARIO" "$w"
+      - name: Remove private throwaway runner files
+        if: ${{ always() }}
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/cedar-in-app-gui" "$RUNNER_TEMP/cedar-recovery-qa-zip"
