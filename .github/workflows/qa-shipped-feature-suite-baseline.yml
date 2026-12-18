@@ -1,0 +1,48 @@
+name: CedarNotes shipped feature-suite baseline
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cedar-shipped-feature-suite-baseline
+  cancel-in-progress: false
+jobs:
+  native-intel-baseline:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot'
+    runs-on: macos-26-intel
+    timeout-minutes: 7
+    steps:
+      - name: Verify and compare exact shipped v1.1.4 with candidate suite failure names
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 1 --retry-delay 2 -o release.zip https://github.com/philwill801/cedarnotes/releases/download/v1.1.4/cedarnotes-v1.1.4.zip
+          printf '%s  %s\n' '28be808e943e648b96f0d5af1b7176a25009d9732b91e612f6b80b96b237da1c' release.zip | shasum -a 256 -c -
+          mkdir -p release
+          ditto -x -k release.zip release
+          app="$RUNNER_TEMP/release/CedarNotes.app"
+          bin="$app/Contents/MacOS/CedarNotes"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.4
+          codesign --verify --deep --strict "$app"
+          export CEDARNOTES_DB_DIR="$RUNNER_TEMP/cn-baseline-feature-fixture"
+          mkdir -p "$CEDARNOTES_DB_DIR"
+          suite_rc=0
+          "$bin" --features-test > "$RUNNER_TEMP/cn-official-feature.log" 2>&1 || suite_rc=$?
+          grep -E '^FAIL: |^features-test:' "$RUNNER_TEMP/cn-official-feature.log" | head -50 || true
+          if grep -q '^features-test:' "$RUNNER_TEMP/cn-official-feature.log"; then
+            echo 'SHIPPED_FEATURE_SUITE completed=true'
+          else
+            echo 'SHIPPED_FEATURE_SUITE completed=false'
+            exit 1
+          fi
+          cat > expected.txt <<'EXPECTED'
+          FAIL: Language: vocabulary bias list built, trimmed and deduped
+          FAIL: Prep: FollowUp: empty closing removes the line; default voice changes nothing else
+          FAIL: Prep: FollowUp: greeting, closing and sign-off use my words
+          EXPECTED
+          grep '^FAIL: ' "$RUNNER_TEMP/cn-official-feature.log" | LC_ALL=C sort > actual.txt || true
+          if test "$suite_rc" -eq 1 && cmp -s expected.txt actual.txt; then
+            echo 'SHIPPED_FEATURE_SUITE same_three_failures=true'
+          else
+            echo 'SHIPPED_FEATURE_SUITE same_three_failures=false'
+          fi
