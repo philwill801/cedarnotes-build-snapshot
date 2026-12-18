@@ -1,0 +1,113 @@
+name: CedarNotes hosted macOS login-context capability probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gui-context:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 5
+    steps:
+      - name: Compare inherited, existing GUI-domain, and LaunchServices contexts
+        shell: bash
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(uname -m)" = x86_64
+          work=$(mktemp -d "$RUNNER_TEMP/cedarnotes-context-input.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          cat > "$work/main.swift" <<'CEDAR_CONTEXT_SOURCE'
+          import Foundation
+          import CoreGraphics
+          import Security
+          
+          // Disposable host-context probe. It never queries an item, reads a credential,
+          // unlocks a Keychain, or writes to macOS settings/Keychain databases.
+          guard CommandLine.arguments.count == 2 else { exit(2) }
+          let output = URL(fileURLWithPath: CommandLine.arguments[1])
+          var lines = ["aqua_session_visible=\(CGSessionCopyCurrentDictionary() != nil)"]
+          var uiAllowed = DarwinBoolean(false)
+          let readUI = SecKeychainGetUserInteractionAllowed(&uiAllowed)
+          if readUI == errSecSuccess {
+              lines.append("default_interaction_allowed=\(uiAllowed.boolValue)")
+          } else {
+              lines.append("default_interaction_allowed=unknown")
+          }
+          // Use no UI for this read-only check so an absent/default Keychain lookup
+          // cannot summon an unlock dialog on the ephemeral host. This is not a claim
+          // about actual item access or about what normal app UI would do.
+          if SecKeychainSetUserInteractionAllowed(false) == errSecSuccess {
+              var kc: SecKeychain?
+              let reference = SecKeychainCopyDefault(&kc)
+              lines.append("default_keychain_found=\(reference == errSecSuccess && kc != nil)")
+              if reference == errSecSuccess, let kc {
+                  var status: SecKeychainStatus = 0
+                  if SecKeychainGetStatus(kc, &status) == errSecSuccess {
+                      lines.append("default_keychain_unlocked=\((status & UInt32(kSecUnlockStateStatus)) != 0)")
+                      lines.append("default_keychain_readable_flag=\((status & UInt32(kSecReadPermStatus)) != 0)")
+                  } else {
+                      lines.append("default_keychain_unlocked=unknown")
+                  }
+              }
+          } else {
+              lines.append("default_keychain_found=unknown")
+          }
+          try (lines.joined(separator: "\n") + "\n").write(to: output, atomically: true, encoding: .utf8)
+          CEDAR_CONTEXT_SOURCE
+          cat > "$work/probe.sh" <<'CEDAR_CONTEXT_SHELL'
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          root=$(mktemp -d "$RUNNER_TEMP/cedar-gui-context.XXXXXXXX")
+          trap 'rm -rf -- "$root"' EXIT
+          app="$root/CedarGUIContext.app"
+          exec_path="$app/Contents/MacOS/CedarGUIContext"
+          mkdir -p "$app/Contents/MacOS"
+          cat > "$app/Contents/Info.plist" <<'PLIST_FIXTURE'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>org.cedarbench.qa.gui-context</string>
+          <key>CFBundleName</key><string>CedarGUIContext</string>
+          <key>CFBundleExecutable</key><string>CedarGUIContext</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          </dict></plist>
+          PLIST_FIXTURE
+          xcrun swiftc "$1" -o "$exec_path" >"$root/compile.log" 2>&1 || {
+            echo 'FAIL: Swift host context probe compile'; grep -E 'error: [A-Za-z][A-Za-z0-9_ ,()!?-]{1,140}$' "$root/compile.log" | sed -E 's/^.* error: /Compiler: /' | head -6 || true; exit 1;
+          }
+          codesign --force --sign - "$app" >"$root/sign.log" 2>&1
+          codesign --verify --strict "$app"
+          current_user_uid=$(id -u)
+          console_uid=$(stat -f %u /dev/console)
+          console_matches=false
+          if [ "$console_uid" = "$current_user_uid" ]; then console_matches=true; fi
+          printf 'OBSERVED: same-process-and-console-UID=%s\n' "$console_matches"
+          gui_available=false
+          if launchctl print "gui/$current_user_uid" >"$root/gui-domain.log" 2>&1; then gui_available=true; fi
+          printf 'OBSERVED: launchd-user-GUI-domain-present=%s\n' "$gui_available"
+          probe() {
+            name=$1; shift
+            py='import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=12).returncode)'
+            if python3 -c "$py" "$@" "$root/$name.summary" >"$root/$name.log" 2>&1 && [ -f "$root/$name.summary" ]; then
+              printf '%s\n' "PASS: route=$name returned fixed fields"
+              grep -E '^(aqua_session_visible|default_interaction_allowed|default_keychain_found|default_keychain_unlocked|default_keychain_readable_flag)=(true|false|unknown)$' "$root/$name.summary"
+            else
+              printf '%s\n' "FAIL: route=$name did not return fixed fields"
+            fi
+          }
+          probe direct "$exec_path"
+          if [ "$gui_available" = true ]; then
+            probe asuser /bin/launchctl asuser "$current_user_uid" "$exec_path"
+            probe launchservices /usr/bin/open -n -W -a "$app" --args
+          else
+            echo 'SKIP: no existing same-user GUI bootstrap domain; no root or login settings were changed.'
+          fi
+          CEDAR_CONTEXT_SHELL
+          bash "$work/probe.sh" "$work/main.swift"
