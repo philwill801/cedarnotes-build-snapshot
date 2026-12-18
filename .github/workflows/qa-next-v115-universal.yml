@@ -1,0 +1,886 @@
+name: CedarNotes v1.1.5 consolidated universal QA
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: cedar-v115-consolidated-universal-qa
+  cancel-in-progress: false
+jobs:
+  native-intel:
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      executable: ${{ steps.package.outputs.executable }}
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot'
+    runs-on: macos-15-intel
+    timeout-minutes: 28
+    steps:
+      - name: Apply candidate patch to exact reviewed public 1.1.4 tag
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          git clone -q --depth 1 --branch v1.1.4 https://github.com/philwill801/cedarnotes.git candidate
+          cd candidate
+          test "$(git rev-parse HEAD)" = 797b8bf8ef90ba8f8b8387d0f0d85f9c2c54744b
+          base64 -D > next.patch.gz <<'PATCH_B64'
+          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
+          vwFILUA/efYAAA==
+          PATCH_B64
+          gzip -dc next.patch.gz > next.patch
+          printf '%s  %s\n' '755dee4222a9fd2e0f0a22de0fcabd97d1f956c3327480ddf6e1bf0442df5b3b' next.patch | shasum -a 256 -c -
+          git apply --check next.patch
+          git apply next.patch
+          git diff --check
+          test ! -e config/oauth-client.json
+      - id: package
+        name: Build verified universal QA archive and run native synthetic fixtures
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP"
+          cd "$work/candidate"
+          if ! CI=true bash build.sh > "$work/cn-build.log" 2>&1; then
+            grep -E 'Sources/CedarNotes/.*swift:[0-9]+:[0-9]+: error:|error:.*SwiftCompile' "$work/cn-build.log" | sed -E 's@^.*Sources/CedarNotes/@Sources/CedarNotes/@' | head -20 || true
+            echo 'FAIL: native build. Raw logs are not copied.'
+            exit 1
+          fi
+          app="$PWD/CedarNotes.app"
+          bin="$app/Contents/MacOS/CedarNotes"
+          codesign --verify --deep --strict "$app"
+          grep -Fx '    static let clientID = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
+          grep -Fx '    static let clientSecret = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
+          export CEDARNOTES_DB_DIR="$work/cn-feature-fixture"
+          mkdir -p "$CEDARNOTES_DB_DIR"
+          key_rc=0
+          "$bin" --dbkey-test > "$work/cn-key.log" 2>&1 || key_rc=$?
+          grep -E '^PASS: recovery:|^FAIL: recovery:|^DBKEY-TEST:' "$work/cn-key.log" | head -30 || true
+          feature_rc=0
+          "$bin" --features-test > "$work/cn-feature.log" 2>&1 || feature_rc=$?
+          grep -E '^PASS: Audio:.*(interrupted|middle part|inferred gap|resumed group|no parts|malformed zero|quote |blocks quote playback)|^PASS: Speaker preview:|^PASS: Deals:.*(source-call scope|explicit replacement|reversal cannot|conflicting duplicate|legacy decisions)|^FAIL: |^features-test:' "$work/cn-feature.log" | head -65 || true
+          grep -Fx 'features-test: 337 checks, 0 failed' "$work/cn-feature.log"
+          test "$key_rc" -eq 0
+          test "$feature_rc" -eq 0
+          echo 'NEXT_NATIVE isolated_fixtures_passed=true'
+
+          restore_test="$work/restore-fixtures"
+          mkdir -m 700 "$restore_test"
+          base64 -D > "$restore_test/main.swift.gz" <<'RESTORE_FIXTURE_B64'
+          H4sIAAAAAAAC/7VZW3PbNhZ+969AODsdcpbiWnEy6aqjzTh2PHXjJJ643j44ngxEQhbWJMCCoG1tmv/ec3DhRRJlJW36UFcgcM75
+          zvUDyotSKk1OZC0yqrkUe3s502RekCk54Tl7SwW9YSrJ2JzWubYf+YOuFXvDlrDp6vJU6B+vQ8VKBgLEzYTsPzynMUlBpJ6Qg6eR
+          OTSj6S18hRPHVNMwqJZCL5jm6Qj00hmtWJDUev6j3V2wjNMNe5lI1bLULBuZHaOCqlumuiepShf8jsHZV6CxLo+k0EzoKrxjqgJ8
+          EzIG2xTYyrIJymeh5gUDEEzd0fyCi5SN//1iH2BEMcn5TFG1BKgTa0uLHb56yyceXbxHtv1jbJ6Qq4QLrsOS6sWEBLTOuPxXwRg6
+          bzRO7uldAjCDmMyWmlUTeyq6jvbmtUgJwODzZfiJZLMJufxwFpNP5BbNc4GIyOg/5JWUOflMQq2WL63dqXPD+/kETkYRmU6bkPzw
+          A0rAlU5kv1h1hUxv4Wc4l4poqm6YNlqNFvgLSuwqJEhuEJzRSp8DsiMJmSVAZRgltCyZyOBj/0MnrqB/VGmpmI9o5A2YU56DSQB4
+          JjOAGUZEL5S8r9CC/0qedQFnEg1SS7M3jH4iigEeAULyipEvJKU6XcAWt6xVjatO073imr3dgnfdqwG6Z0SzjGUuBxMjJdRy0nXd
+          xMmCnJElVhmENbnneiFr/R4iiofAPRCWJ1MieA4muWS+qSCTwWUFFdkZFyyBpbrASO7xufmemELD6D2LzcLV+Bp/BaORC+cIKiLP
+          AvLZZCfKtdaAZIAGKZ0z+PsbmHNuUtIIObiOCa+OuWIpxAUcj86KGgml5KjU7n16bdbR8SeKVYszWzUfmAkpZHulaZ43OTjxRRo3
+          LrZ/wf4sA5edzg9nFcPu8Rmym4umqgCyUwz4ZmyOCQOpA9AIe4CSenGAeeN339RUZWthbWJBGCbF55Uc2ayLzqE99FU966rqJJRZ
+          +xLDUiHvmEHz+vea5h6MVxS7Up64vxF8nytZgFNkFzN6dV4kKOxUsyKk4Ba/D7DIaJvFZT3LebVorX7urbb/NovQoV2+KSkxqKAO
+          NMFggCA2GTBYxSnLqBISetVI2YiP/ifBGzQfwZoefQwvL0+PwygKNmaUw2dbcvPVwERzYoJ1YtqzaYTtHo7N0TgT8kZrxWe16ZdX
+          SSkr/nAOB3hV2WLbly/296GFwhhjyvaIl6jVBqnxKypsOo9NE2g8ghbQ4i9AA5Ro2/hw85BT8MgmtINOPEInvkMnbvSSt0nV4giL
+          GawyofZm4RTIwNlcmCHuelbbKMF/B087DaBUMmUV9pZz+1+hTSO3nrAHltYw3Exn2NonwKsJlDewB5Xx/7PsxO7qSWt6FvKFtb4U
+          WyhxF0CCw7HtKl4QwMeu7n/eU64vheb5a0xji8BVot+CaeNkXmiq6wpSHR0gpCpoDva4KAd2IbD5+I1dzMoY6mIbOpE9EH1Tu+jA
+          eP8GgDwxRjtrf7EFmPDq3KZbXx9MfMcj7MoOtZ1Uv+dgfgAjrMOBUNIAy3hE8hDtiSw3MbVuiaNp851I2YUg6nzF+OMOCF1TId35
+          ELt9jiJia+wINL+DzreN4toRENtd9oDrsCzrCGzWgpU9WwT7Th23u6O9O6pIVpc5B+LCfpV1umBYQ/tGavPhZ5ajdseUXJX/hTQ2
+          Bg1m8Zo9/5yS8U99SvUID26G5kDK76RirR5sYWdM8F4w7IKLhP1xzLMTcNbf6TMreNBpTRF/fZlbWClUDhMV3lo62DqrDmBn5Tug
+          7Ej/ii7XOTXY6vAC0iE96/eRptGsT+1iSFnDpz0n6/u2KTVje2ysNyMTCHcq6WulpAoTHHu/IaZ3sqUUgMNHBsbyxtj01l10emvf
+          IT49+V8Rod656C/X70Au7yb174gJ0AlVZ70m75dcJPzP7xAEL/rR24y9nzRZvYkBt7IeZ8Ht7XH7xcYtd8b21Xh83b25eq2Dw/uW
+          sTJYL6/BhNjesmWa1mW/afulYOv9wO/a9vjwiOfsHaRrxVvzAAG27CJ90ENJS+gTfyviYgS09AZ+Vqu4LpbFTMLMgyv+LUCz/Lpv
+          kaHEFs1xS5TtzsCUAPCoWiiWYxGPrCddtoPKOsdkvQr9fQEfM6JrJOQmemHgrGzoR2WjhHFxbZgAyydpzqiqiHumiRsGGsVOjr9a
+          4NXSkzds53DuDoQuJJAVFCSkWW7eWRqSZknSlLw4wKa/A6t13A53PwGPYnMAGZWuGk/aHcaD27b1BomTag9tRmeJ5AC4BlWHUgKo
+          ZzuCshRzi7FmQwtpB0RW5OOAqJYFT30iYL+g0PbadDDvkgYm4u0y1gbl8x1Rtly3cydpFr/5WtKis8eJT27F5nWFxpOKQQvP8OGA
+          FWUvUWmKDgFYfYIN9q1T8Sm+EjtdjnlaJlMxpX2tAHSCSpauaoh7+bPP0Gge9Q/NqLVHUTH+O/jRHtqWLnbHevDvwORm+END6Rrt
+          zMVIz+mt8U4Qb6KYO1rZIxk7lmH3zIr1OLFXrffJ2lRix/CN7Gu3PF0hSLvVW//QivEcJ5JpG5l/juUVEQxqAECUOYUcx6egFZ4y
+          fN/efWhPp52x36YvFTc5JiMWAr8RPvqzHDBVTQWhTzuG4sBHO3fwoR9n1n2ebbVMa+X0jN1wsXryy2CqmbRd2Q7YrvfwJd+9x5W0
+          qlAKF34igv4S5iF452Nov5KXJDg/vLgICIzVk8PTsyCakI9GQGT+r4Tb/+rw6M3l+adf3l9+eHd4RqAdpLcsm34MnWT7LA9H8J2+
+          t4akabxP/vijsyxM1ob3C6YYsqYn/9hPxsBn/bvtGDX/CZMW7tisGwAA
+          RESTORE_FIXTURE_B64
+          gzip -dc "$restore_test/main.swift.gz" > "$restore_test/main.swift"
+          printf '%s  %s\n' '845a5d7ecaeba84364ce3bcda826f015ca1724f7f0209d4892285671b804225a' "$restore_test/main.swift" | shasum -a 256 -c -
+          b=Sources/CedarNotes/Features/Backup
+          xcrun swiftc -warnings-as-errors "$b/BackupContents.swift" "$b/FreshRestoreJournal.swift" "$b/FreshLibraryRestore.swift" "$restore_test/main.swift" -o "$restore_test/restore-check"
+          "$restore_test/restore-check"
+          out="$work/cedarnotes-qa-output"
+          mkdir -m 700 "$out" "$work/cn-round-trip"
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.5
+          archs="$(lipo -archs "$bin")"
+          [[ " $archs " == *" x86_64 "* && " $archs " == *" arm64 "* ]]
+          codesign -d -r- "$app" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          zip="$out/cedarnotes-v1.1.5-universal-QA-ONLY.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          ditto -x -k "$zip" "$work/cn-round-trip"
+          codesign --verify --deep --strict "$work/cn-round-trip/CedarNotes.app"
+          diff -qr "$app" "$work/cn-round-trip/CedarNotes.app"
+          sha="$(shasum -a 256 "$zip" | awk '{print $1}')"
+          exe="$(shasum -a 256 "$bin" | awk '{print $1}')"
+          "$bin" --qa-verified-update-archive "$zip" "$sha" > "$work/qa-asset-preflight.log" 2>&1
+          grep -E '^UPDATE_ARCHIVE_QA [a-z_]+=true$' "$work/qa-asset-preflight.log"
+          python3 - "$work/cn-round-trip/CedarNotes.app" <<'PY3'
+          import pathlib, re, sys
+          root=pathlib.Path(sys.argv[1]); required={'Contents/Info.plist','Contents/MacOS/CedarNotes','Contents/_CodeSignature/CodeResources','Contents/Resources/diarize.py','Contents/Resources/setup-diarization.sh'}
+          files={p.relative_to(root).as_posix():p for p in root.rglob('*') if p.is_file()}
+          assert required <= files.keys() <= required|{'Contents/Resources/AppIcon.icns'}
+          assert all(not p.is_symlink() for p in root.rglob('*'))
+          secrets=re.compile(rb'[A-Za-z0-9-]{25,}\.apps\.googleusercontent\.com|GOCSPX-[A-Za-z0-9_-]{20,}|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
+          assert not any(secrets.search(p.read_bytes()) for p in files.values())
+          PY3
+          printf 'sha256=%s\nexecutable=%s\n' "$sha" "$exe" >> "$GITHUB_OUTPUT"
+          printf 'EXACT_QA archive_sha256=%s executable_sha256=%s\n' "$sha" "$exe"
+      - name: Retain only the QA ZIP, not fixtures or private logs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: cedarnotes-v1.1.5-universal-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.5-universal-QA-ONLY.zip
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+  arm:
+    needs: native-intel
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [prepared, unprepared]
+    steps:
+      - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: cedarnotes-v1.1.5-universal-QA-ONLY
+          path: ${{ runner.temp }}/cedar-recovery-qa-zip
+      - name: Verify signed ARM artifact and stage synthetic fixture
+        shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          PIN: ${{ needs.native-intel.outputs.sha256 }}
+          EXE_PIN: ${{ needs.native-intel.outputs.executable }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          test "$(id -u)" = "$(stat -f %u /dev/console)"
+          test ! -e "$HOME/Library/Application Support/CedarNotes"
+          if /usr/bin/pgrep -x CedarNotes; then echo 'FAIL: unexpected prior CedarNotes process'; exit 1; fi
+          w="$RUNNER_TEMP/cedar-in-app-gui"
+          mkdir -m 700 -p "$w/candidate" "$w/installed" "$w/visuals"
+          file="$RUNNER_TEMP/cedar-recovery-qa-zip/cedarnotes-v1.1.5-universal-QA-ONLY.zip"
+          test -f "$file" && test ! -L "$file"
+          test "$(find "$RUNNER_TEMP/cedar-recovery-qa-zip" -type f | wc -l | tr -d ' ')" = 1
+          [[ "$PIN" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$PIN" "$file" | shasum -a 256 -c -
+          ditto -x -k "$file" "$w/candidate"
+          app="$w/candidate/CedarNotes.app"
+          seed="$w/installed/CedarNotes.app"
+          exe=Contents/MacOS/CedarNotes
+          verify() {
+            local architectures
+            architectures="$(lipo -archs "$1/$exe")"
+            [[ " $architectures " == *" arm64 "* ]]
+            if [ "$1" = "$app" ]; then [[ " $architectures " == *" x86_64 "* ]]; fi
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$app"
+          [[ "$EXE_PIN" =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$EXE_PIN" "$app/$exe" | shasum -a 256 -c -
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.5
+          printf 'RECOVERY_GUI exact_retained_executable_sha256=%s\n' "$(shasum -a 256 "$app/$exe" | awk '{print $1}')"
+          if [ "$SCENARIO" = prepared ]; then
+            ditto "$app" "$seed"
+            /usr/libexec/PlistBuddy -c 'Set CFBundleVersion 11599' "$seed/Contents/Info.plist"
+            codesign --force --deep --sign - -r='designated => identifier "com.cedarnotes.app"' "$seed"
+            verify "$seed"
+          else
+            old="$w/previous-v114.zip"
+            curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.4/cedarnotes-v1.1.4.zip -o "$old"
+            printf '%s  %s\n' 28be808e943e648b96f0d5af1b7176a25009d9732b91e612f6b80b96b237da1c "$old" | shasum -a 256 -c -
+            ditto -x -k "$old" "$w/installed"
+            verify "$seed"
+            printf '%s  %s\n' 9cb9b50e7d27ae8f851fe1dc116e805bb866d169254799e7c4d04bc8b651ac36 "$seed/$exe" | shasum -a 256 -c -
+          fi
+          seed_hash="$(codesign -dvvv "$seed" 2>&1 | sed -n 's/^CDHash=//p')"
+          exact_hash="$(codesign -dvvv "$app" 2>&1 | sed -n 's/^CDHash=//p')"
+          [[ "$seed_hash" =~ ^[a-f0-9]{40}$ && "$exact_hash" =~ ^[a-f0-9]{40}$ ]]
+          test "$seed_hash" != "$exact_hash"
+          echo 'RECOVERY_GUI different_seed_vs_retained_candidate_code_directory_hash=true'
+          shasum -a 256 "$seed/$exe" | awk '{print $1}' > "$w/seed-binary-sha"
+          fixture="$w/input.tgz"
+          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$fixture"
+          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$fixture" | shasum -a 256 -c -
+          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
+          tar -xzf "$fixture" -C "$w" "$fixture_dir"
+          defaults write com.cedarnotes.app askBeforeRecording -bool false
+          defaults write com.cedarnotes.app autoDetect -bool false
+          defaults write com.cedarnotes.app cedarnotes.entities.v2 -bool true
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=90).returncode)' "$seed/$exe" --selftest "$w/$fixture_dir" --selftest-work "$w/seed" >"$w/seed.private.log" 2>&1; then
+            echo 'FAIL: seed fixture did not complete, raw logs not published.'; exit 1
+          fi
+          test -f "$w/seed/db/cedarnotes.sqlite" && test ! -L "$w/seed/db/cedarnotes.sqlite"
+          mkdir -m 700 -p "$w/seed/db/audio"
+          printf '%s' 'synthetic recording marker' > "$w/seed/db/audio/migration-fixture.wav"
+          echo 'RECOVERY_GUI four_note_synthetic_encrypted_fixture_seeded=true'
+      - id: rehearsal
+        name: Rehearse actual CedarNotes GUI with prepared or unprepared legacy data
+        shell: bash
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: |
+          set -euo pipefail
+          umask 077
+          w="$RUNNER_TEMP/cedar-in-app-gui"
+          cat > "$w/gui.swift" <<'CEDAR_RECOVERY_AX'
+          import AppKit
+          import ApplicationServices
+          import CoreGraphics
+          import Foundation
+
+          func value(_ e: AXUIElement, _ k: String) -> CFTypeRef? {
+              var v: CFTypeRef?
+              return AXUIElementCopyAttributeValue(e, k as CFString, &v) == .success ? v : nil
+          }
+          func string(_ e: AXUIElement, _ k: String) -> String { value(e, k) as? String ?? "" }
+          func nodes(_ el: AXUIElement, _ max: Int) -> [AXUIElement] {
+              var queue = [el], result: [AXUIElement] = []
+              while !queue.isEmpty && result.count < max {
+                  let node = queue.removeFirst()
+                  result.append(node)
+                  if let children = value(node, kAXChildrenAttribute) as? [AXUIElement] {
+                      queue.append(contentsOf: children.prefix(55))
+                  }
+              }
+              return result
+          }
+          func matches(_ node: AXUIElement, id: String, title: String?) -> Bool {
+              if string(node, kAXIdentifierAttribute) == id && !id.isEmpty { return true }
+              guard let title else { return false }
+              return [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute,kAXPlaceholderValueAttribute].contains { string(node,$0) == title }
+          }
+          func readCode(_ e: AXUIElement) -> String? {
+              for k in [kAXValueAttribute,kAXTitleAttribute,kAXDescriptionAttribute] {
+                  let text = string(e,k).trimmingCharacters(in: .whitespacesAndNewlines)
+                  if text.utf8.count == 44, let b = Data(base64Encoded: text), b.count == 32, b.base64EncodedString() == text { return text }
+              }
+              return nil
+          }
+
+          let args = CommandLine.arguments, env = ProcessInfo.processInfo.environment
+          let manager = NSWorkspace.shared
+          let keys = ["backup":("","Backup"), "begin":("libraryRecoveryBegin","Set up local recovery"),
+                      "enable":("libraryRecoveryEnable","Enable local recovery"), "unlock":("libraryRecoveryUnlock","Unlock library"),
+                      "cancel":("","Cancel"), "try-keychain":("libraryRecoveryTryKeychain","Try macOS Keychain instead"),
+                      "permissions-review":("","Review permissions"), "permissions-check":("","Check permissions"),
+                      "permissions-ready":("","Check recording readiness"), "permissions-ok":("","Permissions OK"),
+                      "permissions-done":("","Done"), "check-updates":("","Check for Updates")]
+          let fields = ["confirm":("libraryRecoveryConfirm","Re-enter the saved CedarNotes code"),
+                        "recovery-code":("libraryRecoveryCode","CedarNotes recovery code")]
+          guard args.count >= 3, let pid = pid_t(args[2]), pid > 1, env["GITHUB_ACTIONS"] == "true",
+                env["RUNNER_ENVIRONMENT"] == "github-hosted", let temporary = env["RUNNER_TEMP"], AXIsProcessTrusted(),
+                let process = NSRunningApplication(processIdentifier: pid),
+                let bundle = process.bundleURL, bundle.lastPathComponent == "CedarNotes.app",
+                bundle.resolvingSymlinksInPath().path.hasPrefix(URL(fileURLWithPath: temporary).resolvingSymlinksInPath().path + "/cedar-in-app-gui/") else { exit(2) }
+          let app = AXUIElementCreateApplication(pid)
+          AXUIElementSetMessagingTimeout(app, 0.15)
+          let windows = value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+          let targets = windows.filter { string($0,kAXTitleAttribute) == "CedarNotes" }
+          if args[1] == "quit" { exit(process.terminate() ? 0 : 3) }
+          guard targets.count == 1 else { exit(3) }
+          let tree = nodes(targets[0], 900)
+          func unique(_ role: String, _ id: String, _ title: String?) -> AXUIElement? {
+              let found = tree.filter { string($0,kAXRoleAttribute) == role && matches($0,id:id,title:title) }
+              return found.count == 1 ? found[0] : nil
+          }
+
+          switch args[1] {
+          case "resize", "resize-min":
+              var size = args[1] == "resize-min" ? CGSize(width:720,height:590) : CGSize(width:1000,height:675)
+              let desktop = CGDisplayBounds(CGMainDisplayID())
+              var origin = CGPoint(x:desktop.minX + 4,y:desktop.minY + 44)
+              if let corner = AXValueCreate(.cgPoint,&origin) {
+                  _ = AXUIElementSetAttributeValue(targets[0], kAXPositionAttribute as CFString, corner)
+              }
+              guard let axSize = AXValueCreate(.cgSize, &size),
+                    AXUIElementSetAttributeValue(targets[0], kAXSizeAttribute as CFString, axSize) == .success else { exit(5) }
+          case "size":
+              guard let raw = value(targets[0],kAXSizeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else { exit(5) }
+              var size = CGSize.zero
+              guard AXValueGetValue(raw as! AXValue, .cgSize, &size) else { exit(6) }
+              print("\(Int(size.width))x\(Int(size.height))")
+          case "observe":
+              let safeText = tree.filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }.flatMap { e in
+                  [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute].map { string(e,$0) }
+              }.joined(separator:" ").lowercased()
+              func emit(_ name: String, _ yes: Bool) { print("GUI \(name)=\(yes)") }
+              emit("permission_sheet_visible", safeText.contains("ready to record?") && safeText.contains("microphone") && safeText.contains("screen & system audio recording"))
+              emit("mic_working", safeText.contains("records your side of the call."))
+              emit("mic_authorized_but_device_unavailable", safeText.contains("allowed, but no microphone input is available"))
+              emit("screen_working", safeText.contains("hears the other people on the call."))
+              emit("screen_grant_not_visible", safeText.contains("made this grant available to cedarnotes"))
+              emit("screen_authorized_but_display_unavailable", safeText.contains("screencapturekit couldn’t find a shareable display"))
+              emit("try_keychain_present", unique(kAXButtonRole,"libraryRecoveryTryKeychain","Try macOS Keychain instead") != nil)
+              emit("recovery_locked", unique(kAXButtonRole,"libraryRecoveryUnlock","Unlock library") != nil)
+              emit("recovery_refused", safeText.contains("could not verify the code and encrypted library"))
+              emit("recovery_enabled", safeText.contains("local recovery enabled") || safeText.contains("a local recovery copy exists"))
+              emit("setup_available", unique(kAXButtonRole,"libraryRecoveryBegin","Set up local recovery") != nil)
+              emit("library_fixture_notes", safeText.contains("investor call with alpine ventures") && safeText.contains("team sync"))
+              emit("startup_waiting",safeText.contains("still waiting for the existing library key") || safeText.contains("could not open your existing library"))
+              emit("macos_only_keychain_guidance",safeText.contains("review it there, not in cedarnotes") || safeText.contains("do not reset keychain or delete your library"))
+              emit("previous_app_shown_in_failed_startup",unique(kAXButtonRole,"showPreviousCedarNotesApp","Show Previous App") != nil)
+              emit("current_feed_concluded_no_newer_build",safeText.contains("up to date"))
+              emit("checking_feed_active",safeText.contains("checking for updates"))
+              emit("feed_could_not_be_verified",safeText.contains("could not check github") || safeText.contains("could not check for updates") || safeText.contains("did not return a regular cedarNotes release".lowercased()))
+              emit("capture_control_present",unique(kAXButtonRole,"","Record speakerphone") != nil)
+          case "click", "clickable":
+              guard args.count == 4, let pick = keys[args[3]], let node = unique(kAXButtonRole,pick.0,pick.1),
+                    (value(node,kAXEnabledAttribute) as? NSNumber)?.boolValue == true else { exit(4) }
+              if args[1] == "click" { guard AXUIElementPerformAction(node, kAXPressAction as CFString) == .success else { exit(5) } }
+          case "read-generated":
+              guard unique(kAXButtonRole,"libraryRecoveryEnable","Enable local recovery") != nil else { exit(4) }
+              let explicit = tree.filter { string($0,kAXIdentifierAttribute) == "libraryRecoveryNewCode" }.compactMap(readCode)
+              let values = explicit.isEmpty ? tree.filter { string($0,kAXRoleAttribute) == kAXStaticTextRole }.compactMap(readCode) : explicit
+              guard Set(values).count == 1, let code = values.first else { exit(5) }
+              // The fixture driver pipes this test-only code in memory, never to logs or disk.
+              FileHandle.standardOutput.write(Data(code.utf8))
+          case "set-code":
+              guard args.count == 4, let pick = fields[args[3]], let node = unique(kAXTextFieldRole,pick.0,pick.1),
+                    string(node,kAXSubroleAttribute) == "AXSecureTextField" else { exit(4) }
+              let bytes = FileHandle.standardInput.readDataToEndOfFile()
+              guard bytes.count == 44, let text = String(data:bytes,encoding:.utf8),
+                    let decoded = Data(base64Encoded:text), decoded.count == 32, decoded.base64EncodedString() == text else { exit(4) }
+              guard AXUIElementSetAttributeValue(node,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success else { exit(5) }
+              if AXUIElementSetAttributeValue(node,kAXValueAttribute as CFString,text as CFString) != .success {
+                  // Fallback only for an already-focused CedarNotes product SecureField;
+                  // this is a synthetic recovery code, never a macOS credential dialog.
+                  guard (value(node,kAXFocusedAttribute) as? NSNumber)?.boolValue == true else { exit(5) }
+                  let chars = Array(text.utf16)
+                  guard let down = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:true),
+                        let up = CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) else { exit(5) }
+                  down.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+                  up.keyboardSetUnicodeString(stringLength:chars.count,unicodeString:chars)
+                  down.postToPid(pid); up.postToPid(pid)
+              }
+          case "window-id":
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] ?? []
+              let own = list.filter { ($0[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid &&
+                  ($0[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 &&
+                  (($0[kCGWindowName as String] as? String) == "CedarNotes" ||
+                  (($0[kCGWindowBounds as String] as? [String: NSNumber])?["Width"]?.doubleValue ?? 0) >= 650) }
+              guard own.count == 1, let id = own[0][kCGWindowNumber as String] as? NSNumber else { exit(5) }
+              print(id.uint32Value)
+          default: exit(2)
+          }
+          CEDAR_RECOVERY_AX
+          xcrun swiftc "$w/gui.swift" -framework AppKit -framework ApplicationServices -framework CoreGraphics -o "$w/recovery-gui"
+          cat > "$w/rehearse.py" <<'CEDAR_RECOVERY_DRIVER'
+          import base64, hashlib, os, pathlib, re, shutil, signal, subprocess, sys, time
+
+          mode, stage = sys.argv[1:]
+          w = pathlib.Path(stage).resolve()
+          installed = w / 'installed' / 'CedarNotes.app'
+          rel = 'Contents/MacOS/CedarNotes'
+          binary = installed / rel
+          exact = w / 'candidate' / 'CedarNotes.app' / rel
+          old = w / 'original-seed.app'
+          fixture = w / 'seed' / 'db'
+          db = fixture / 'cedarnotes.sqlite'
+          copy = fixture / 'library-key-recovery.cedarkey'
+          audio = fixture / 'audio' / 'migration-fixture.wav'
+          private_log = pathlib.Path.home() / 'Library/Logs/CedarNotes/launch.log'
+          code = None
+          pid = None
+          baseline = None
+
+          def run(args, data=None, timeout=7):
+              return subprocess.run([str(a) for a in args],input=data,capture_output=True,timeout=timeout)
+
+          def mark(name, ok=True):
+              print('RECOVERY_GUI '+name+'='+str(bool(ok)).lower(),flush=True)
+              if not ok: raise SystemExit(1)
+
+          def hashfile(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          def pexact():
+              r=run(['/usr/bin/pgrep','-x','CedarNotes'])
+              ids=[int(x) for x in r.stdout.split() if x.isdigit()]
+              if len(ids)!=1:return None
+              actual=run(['/bin/ps','-p',ids[0],'-o','comm=']).stdout.decode(errors='replace').strip()
+              if actual and pathlib.Path(actual).resolve()==binary.resolve():return ids[0]
+              details=run(['/usr/sbin/lsof','-a','-p',ids[0],'-d','txt','-Fn'])
+              return ids[0] if 'n'+str(binary.resolve()) in details.stdout.decode(errors='replace').splitlines() else None
+
+          def newlog():
+              global baseline
+              if private_log.is_symlink(): raise RuntimeError('unexpected log link')
+              baseline=(private_log.stat().st_ino, private_log.stat().st_size) if private_log.is_file() else (None,0)
+
+          def current_log():
+              if private_log.is_symlink() or not private_log.is_file():return ''
+              with private_log.open('rb') as f:
+                  st=os.fstat(f.fileno())
+                  if baseline[0] not in (None, st.st_ino) or baseline[1]>st.st_size:return ''
+                  f.seek(baseline[1]);return f.read(128000).decode(errors='replace')
+
+          def wait(condition, seconds=12):
+              end=time.monotonic()+seconds
+              while time.monotonic()<end:
+                  try:
+                      result=condition()
+                      if result:return result
+                  except (OSError, subprocess.TimeoutExpired):pass
+                  time.sleep(0.35)
+              return None
+
+          def launch():
+              global pid
+              mark('no_prior_CedarNotes_process',run(['/usr/bin/pgrep','-x','CedarNotes']).returncode==1)
+              newlog()
+              ret=run(['/usr/bin/open','-n','-a',installed,'--env','CEDARNOTES_DB_DIR='+str(fixture)])
+              mark('normal_LaunchServices_start',ret.returncode==0)
+              pid=wait(pexact)
+              mark('exact_bundle_process_identified',pid is not None)
+
+          def ax(action,*args,data=None):
+              if not pid or pexact()!=pid:return None
+              return run([w/'recovery-gui',action,pid,*args],data=data,timeout=8)
+
+          def observes(key):
+              result=ax('observe')
+              return bool(result and result.returncode==0 and f'GUI {key}=true'.encode() in result.stdout.splitlines())
+
+          def click(name):
+              ok=wait(lambda: (a:=ax('clickable',name)) and a.returncode==0,10)
+              if not ok:return False
+              result=ax('click',name)
+              return bool(result and result.returncode==0)
+
+          def permission_snapshot(stage):
+              opts=('permissions-review','permissions-ready','permissions-check','permissions-ok')
+              def report(n, flag):print('TCC_READONLY '+stage+'_'+n+'='+str(bool(flag)).lower(),flush=True)
+              try:
+                  pick=wait(lambda:next((p for p in opts if (a:=ax('clickable',p)) and a.returncode==0),None))
+                  opened=bool(pick and click(pick))
+                  report('app_permissions_panel_opened',opened)
+                  if not opened:return None
+                  visible=wait(lambda:observes('permission_sheet_visible'))
+                  report('exact_app_read_only_TCC_status_labels_visible',visible)
+                  names=('mic_working','mic_authorized_but_device_unavailable','screen_working','screen_grant_not_visible','screen_authorized_but_display_unavailable')
+                  result={k:observes(k) for k in names} if visible else None
+                  if result:
+                      for k,v in result.items():report(k,v)
+                  report('closed_permissions_panel_without_changes',click('permissions-done'))
+                  return result
+              except (OSError, subprocess.TimeoutExpired):
+                  report('observations_within_deadline',False)
+                  return None
+
+
+          def read_code():
+              result=ax('read-generated')
+              if result and result.returncode==0 and re.fullmatch(rb'[A-Za-z0-9+/]{43}=',result.stdout):
+                  return result.stdout
+              return None
+
+          def enter(which, text):
+              result=ax('set-code',which,data=text)
+              return bool(result and result.returncode==0)
+
+          def stop(force=False):
+              global pid
+              if not pid or pexact()!=pid: pid=None;return True
+              a=ax('quit')
+              gone=wait(lambda: pexact()!=pid,8)
+              if not gone and force and pexact()==pid:
+                  os.kill(pid,signal.SIGTERM)
+                  gone=wait(lambda: pexact()!=pid,6)
+              if gone: pid=None
+              return bool(gone)
+
+          def shot(dest):
+              a=ax('window-id')
+              if not a or a.returncode or not a.stdout.strip().isdigit():return False
+              out=w/'visuals'/dest
+              r=run(['/usr/sbin/screencapture','-x','-o','-l',int(a.stdout),out])
+              return r.returncode==0 and out.is_file() and out.stat().st_size>2048
+
+          def replace():
+              if installed.exists():installed.rename(old)
+              r=run(['/usr/bin/ditto',w/'candidate'/'CedarNotes.app',installed],timeout=20)
+              mark('exact_retained_ARM_binary_placed_at_same_path',r.returncode==0 and hashfile(binary)==hashfile(exact) and
+                   run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0)
+
+          try:
+              if mode=='prepared':
+                  launch()
+                  mark('seed_build_database_opened',wait(lambda:'Database init: open ok' in current_log(),15))
+                  mark('seed_existing_notes_in_actual_GUI',wait(lambda:observes('library_fixture_notes')))
+                  ax('resize')
+                  mark('backup_view_opened',click('backup'))
+                  mark('opt_in_setup_visible',wait(lambda:observes('setup_available')))
+                  mark('opt_in_setup_started',click('begin'))
+                  code=wait(read_code)
+                  mark('generated_test_only_code_observed_privately',code is not None)
+                  mark('cancellation_pressed_before_commit',click('cancel'))
+                  mark('cancellation_left_no_recovery_copy',not copy.exists())
+                  mark('second_opt_in_setup_started',click('begin'))
+                  code=wait(read_code)
+                  mark('new_test_only_code_observed_privately',code is not None)
+                  mark('confirmation_was_unavailable_until_code_entered',bool((a:=ax('clickable','enable')) and a.returncode!=0))
+                  mark('synthetic_code_entered_in_product_confirmation_field',enter('confirm',code))
+                  mark('explicit_enable_button_pressed',click('enable'))
+                  mark('recovery_copy_saved_by_actual_UI',wait(lambda:copy.is_file() and observes('recovery_enabled'),20))
+                  mark('seed_build_quit_gracefully',stop())
+                  stable_copy_and_media=[hashfile(p) for p in (copy,audio)]
+                  launch()
+                  mark('same_signed_seed_locked_with_explicit_original_keychain_choice',wait(lambda:observes('try_keychain_present')))
+                  mark('lost_code_no_automatic_legacy_key_lookup_before_user_action','library key: lookup entered' not in current_log())
+                  mark('lost_code_user_chose_original_keychain_without_code',click('try-keychain'))
+                  mark('lost_code_existing_authorized_key_opened_only_the_original_library',wait(lambda:'library key: lookup returned status 0' in current_log() and 'Library recovery: unlocked' in current_log() and observes('library_fixture_notes'),22))
+                  mark('lost_code_success_read_did_not_add_or_replace_key_or_copy','library key: add entered' not in current_log() and stable_copy_and_media==[hashfile(p) for p in (copy,audio)])
+                  prior_tcc=permission_snapshot('before')
+                  mark('same_signed_seed_closed_after_lost_code_and_TCC_observation',stop())
+                  before=[hashfile(p) for p in (db,copy,audio)]
+                  replace()
+                  launch()
+                  mark('exact_candidate_locked_GUI_has_no_library_or_capture_control',wait(lambda:observes('recovery_locked')) and not observes('library_fixture_notes') and not observes('capture_control_present'))
+                  mark('locked_app_window_captured_without_test_code',shot('recovery-locked.png'))
+                  incorrect=base64.b64encode(os.urandom(32))
+                  mark('incorrect_fixture_code_entered',enter('recovery-code',incorrect))
+                  mark('incorrect_code_submitted',click('unlock'))
+                  mark('incorrect_code_kept_library_locked',wait(lambda:observes('recovery_refused')) and observes('recovery_locked') and 'Database init: open ok' not in current_log())
+                  mark('locked_and_wrong_code_preserved_files',before==[hashfile(p) for p in (db,copy,audio)])
+                  mark('correct_fixture_code_entered',enter('recovery-code',code))
+                  mark('correct_code_submitted',click('unlock'))
+                  del code
+                  mark('exact_candidate_unlocked_by_recovery_and_rendered_original_notes',wait(lambda:'Library recovery: unlocked' in current_log() and observes('library_fixture_notes'),22))
+                  mark('recovery_launch_did_not_invoke_legacy_key_lookup_or_create','library key: lookup entered' not in current_log() and 'library key: add entered' not in current_log())
+                  mark('media_marker_and_recovery_copy_retained',before[1:]==[hashfile(p) for p in (copy,audio)])
+                  mark('stored_recording_preferences_retained',all(run(['/usr/bin/defaults','read','com.cedarnotes.app',k]).stdout.strip()==b'0' for k in ('autoDetect','askBeforeRecording')))
+                  mark('ready_app_window_captured_without_test_code',shot('recovery-ready.png'))
+                  mark('restored_actual_GUI_Check_for_Updates_button_pressed',click('check-updates'))
+                  feed=wait(lambda:observes('current_feed_concluded_no_newer_build') or observes('feed_could_not_be_verified'),25)
+                  mark('actual_GUI_check_returned_a_conclusive_safe_status',feed)
+                  print('UPDATE_REHEARSAL live_official_feed_check_succeeded_and_found_no_newer_build='+str(observes('current_feed_concluded_no_newer_build')).lower(),flush=True)
+                  def measured(width):
+                      res=ax('size')
+                      return bool(res and res.returncode==0 and res.stdout.strip().startswith(str(width).encode()+b'x'))
+                  def capture_resize(action,width,name):
+                      ax(action)
+                      accepted=wait(lambda:measured(width),5)
+                      if not accepted: ax(action); accepted=wait(lambda:measured(width),7)
+                      obs=ax('size')
+                      if obs and re.fullmatch(rb'[0-9]{3,4}x[0-9]{3,4}',obs.stdout.strip()):
+                          print('VISUAL_GEOMETRY '+name+'='+obs.stdout.strip().decode('ascii'),flush=True)
+                      # Keep code-free actual pixels even if the VM clamps the request.
+                      captured=shot('update-controls-'+name+'.png')
+                      mark(name+'_pixels_saved_for_manual_review',captured)
+                      mark(name+'_window_width_matches_requested',accepted)
+                  capture_resize('resize-min',720,'min')
+                  capture_resize('resize',1000,'wide')
+
+
+                  candidate_tcc=permission_snapshot('after')
+                  both_tcc=prior_tcc is not None and candidate_tcc is not None
+                  print('TCC_READONLY before_and_after_app_specific_checks_observed='+str(both_tcc).lower(),flush=True)
+                  if both_tcc:print('TCC_READONLY observed_readiness_statuses_match='+str(prior_tcc==candidate_tcc).lower(),flush=True)
+                  print('TCC_READONLY real_recording_and_permission_changes_exercised=false',flush=True)
+                  mark('exact_candidate_quit_gracefully',stop())
+                  after_first_success=[hashfile(p) for p in (db,copy,audio)]
+                  launch()
+                  mark('changed_signed_candidate_safely_locked_before_explicit_lost_code_attempt',wait(lambda:observes('try_keychain_present')) and 'library key: lookup entered' not in current_log())
+                  mark('changed_candidate_tried_original_only_from_explicit_user_action',click('try-keychain'))
+                  mark('changed_candidate_entered_existing_key_read',wait(lambda:'explicit authentication UI allowed: true' in current_log()))
+                  time.sleep(6)
+                  logs=current_log()
+                  opened='Library recovery: unlocked' in logs
+                  print('RECOVERY_GUI changed_hash_original_key_opened_without_entering_OS_credentials='+str(opened).lower(),flush=True)
+                  mark('changed_hash_explicit_read_never_generated_a_key','library key: add entered' not in logs)
+                  if opened:
+                      mark('changed_hash_existing_authorized_key_opened_original_notes',wait(lambda:observes('library_fixture_notes')))
+                      mark('changed_hash_success_preserved_code_and_media',after_first_success[1:]==[hashfile(p) for p in (copy,audio)])
+                  else:
+                      mark('changed_hash_failed_or_pending_read_preserved_original_files',after_first_success==[hashfile(p) for p in (db,copy,audio)])
+                  mark('changed_hash_app_stopped_without_system_dialog_actions',stop(force=not opened))
+              elif mode=='unprepared':
+                  mark('exact_old_fixture_has_no_recovery_copy',not copy.exists())
+                  before=[hashfile(p) for p in (db,audio)]
+                  replace()
+                  launch()
+                  mark('legacy_existing_key_lookup_started',wait(lambda:'explicit authentication UI allowed: false' in current_log(),16))
+                  mark('actual_startup_UI_stayed_in_waiting_or_unavailable_state',wait(lambda:observes('startup_waiting'),25))
+                  mark('actual_UI_explains_normal_OS_Keychain_and_no_reset',wait(lambda:observes('macos_only_keychain_guidance')))
+                  logs=current_log()
+                  mark('no_database_open_key_add_or_recovery_copy','Database init: open ok' not in logs and 'library key: add entered' not in logs and not copy.exists())
+                  mark('no_library_or_capture_controls_visible_in_failed_startup',not observes('library_fixture_notes') and not observes('capture_control_present'))
+                  mark('unprepared_original_database_and_media_bytes_unchanged',before==[hashfile(p) for p in (db,audio)])
+                  mark('normal_candidate_stopped_without_system_dialog_actions',stop(force=True))
+                  installed.rename(w/'candidate-unprepared-test.app')
+                  old.rename(installed)
+                  # Exercise the app's new production swap helper, not the legacy v1.1.3 helper.
+                  zip=w.parent/'cedar-recovery-qa-zip'/'cedarnotes-v1.1.5-universal-QA-ONLY.zip'
+                  processor=w/'candidate'/'CedarNotes.app'/rel
+                  result=run([processor,'--updater-install-test',zip,installed],timeout=65)
+                  mark('new_updater_helper_executed_from_exact_candidate',result.returncode==0 and
+                       b'PASS: signed previous app remains available before library health is known' in result.stdout)
+                  kept=pathlib.Path(str(installed)+'.cedarnotes-rollback')/'CedarNotes.app'
+                  mark('new_updater_retained_the_exact_old_executable_and_preserved_exact_new_bytes',
+                       hashfile(kept/rel)==(w/'seed-binary-sha').read_text().strip() and hashfile(binary)==hashfile(exact))
+                  launch()
+                  mark('new_updater_retained_old_app_when_new_library_failed_to_open',wait(lambda:observes('startup_waiting') and observes('previous_app_shown_in_failed_startup'),28) and kept.is_dir())
+                  logs=current_log()
+                  mark('attempted_update_never_generated_replacement_key_or_changed_data','library key: add entered' not in logs and 'Database init: open ok' not in logs and before==[hashfile(p) for p in (db,audio)])
+                  mark('new_updater_candidate_stopped_safely',stop(force=True))
+                  installed.rename(w/'candidate-after-safe-update.app')
+                  kept.rename(installed)
+                  kept.parent.rmdir()
+                  launch()
+                  mark('actual_old_app_reopened_original_library_from_safe_helper_backup',wait(lambda:'Database init: open ok' in current_log() and observes('library_fixture_notes'),25))
+                  mark('actual_old_app_audio_marker_still_unchanged',hashfile(audio)==before[1])
+                  mark('actual_old_app_quit_after_real_rollback',stop())
+              else:raise SystemExit(2)
+          finally:
+              if pexact(): stop(force=True)
+              if old.exists():
+                  if installed.exists(): installed.rename(w/'candidate-after-rehearsal.app')
+                  old.rename(installed)
+                  mark('signed_seed_bundle_restored_and_matches_original_executable',run(['/usr/bin/codesign','--verify','--deep','--strict',installed]).returncode==0 and hashfile(binary)==(w/'seed-binary-sha').read_text().strip())
+          CEDAR_RECOVERY_DRIVER
+          python3 "$w/rehearse.py" "$SCENARIO" "$w"
+      - name: Retain only code-free synthetic CedarNotes windows
+        if: ${{ always() && matrix.scenario == 'prepared' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: v115-qa-only-window-min-wide-synthetic
+          path: |
+            ${{ runner.temp }}/cedar-in-app-gui/visuals/update-controls-min.png
+            ${{ runner.temp }}/cedar-in-app-gui/visuals/update-controls-wide.png
+          if-no-files-found: warn
+          retention-days: 3
+          compression-level: 0
+      - name: Remove private throwaway runner files
+        if: ${{ always() }}
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/cedar-in-app-gui" "$RUNNER_TEMP/cedar-recovery-qa-zip"
