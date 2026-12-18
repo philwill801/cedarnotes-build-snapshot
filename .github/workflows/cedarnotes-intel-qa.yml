@@ -1,4 +1,4 @@
-name: CedarNotes recovery UI Intel build and arm64 QA retention
+name: CedarNotes lost-code fallback Intel build and arm64 QA retention
 on:
   workflow_dispatch:
 permissions:
@@ -38,10 +38,10 @@ jobs:
           test ! -e config
           cat > "$work/recovery-production-scope.patch" <<'CEDAR_RECOVERY_PATCH'
           diff --git a/Sources/CedarNotes/AppState.swift b/Sources/CedarNotes/AppState.swift
-          index 1ce600c..2e11bf1 100644
+          index 1ce600c..c908ae4 100644
           --- a/Sources/CedarNotes/AppState.swift
           +++ b/Sources/CedarNotes/AppState.swift
-          @@ -29,6 +29,11 @@ final class AppState: ObservableObject {
+          @@ -29,6 +29,12 @@ final class AppState: ObservableObject {
                @Published var liveOthers: String = ""
                @Published var meetings: [Meeting] = []
                @Published var statusLine: String = ""
@@ -49,11 +49,12 @@ jobs:
           +    var startupLibraryReady: Bool { startupLibraryPhase == .ready }
           +    @Published private(set) var recoveryUnlockInProgress = false
           +    @Published private(set) var recoveryUnlockProblem: String?
+          +    @Published private(set) var recoveryProgressMessage: String?
           +    private let libraryOpenLane = DispatchQueue(label: "com.cedarnotes.library-open", qos: .userInitiated)
                @Published private(set) var captureNotices: [Int64: String] = [:]
                @Published var importStatus: String = ""
                @Published var autoDetect: Bool {
-          @@ -80,7 +85,6 @@ final class AppState: ObservableObject {
+          @@ -80,7 +86,6 @@ final class AppState: ObservableObject {
                    autoDetect = UserDefaults.standard.object(forKey: "autoDetect") as? Bool ?? true
                    askBeforeRecording = UserDefaults.standard.object(forKey: "askBeforeRecording") as? Bool ?? true
                    statusLine = "Starting…"
@@ -61,7 +62,7 @@ jobs:
                    // Stop and save the recording when the Mac goes to sleep.
                    sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
                        Task { @MainActor in
-          @@ -89,27 +93,81 @@ final class AppState: ObservableObject {
+          @@ -89,27 +94,95 @@ final class AppState: ObservableObject {
                        }
                    }
                    PermissionModel.shared.refresh()
@@ -77,9 +78,10 @@ jobs:
           +            LaunchLog.log("Library recovery: waiting for user code")
           +            return
           +        case .unavailable:
-          +            startupLibraryPhase = .unavailable
+          +            startupLibraryPhase = .recoveryLocked
           +            statusLine = ""
-          +            LaunchLog.log("Library recovery file unavailable; refusing fallback")
+          +            recoveryUnlockProblem = "The local recovery copy could not be read. You can try the original key in macOS Keychain."
+          +            LaunchLog.log("Library recovery file unavailable; no automatic fallback")
           +            return
           +        case .absent: break
           +        }
@@ -115,18 +117,31 @@ jobs:
           +    }
           +
           +    func unlockRecoveryLibrary(code: String) {
+          +        startRecovery(message: "Checking the code and encrypted library…",
+          +                      failure: "CedarNotes could not verify the code and encrypted library. Nothing was replaced.",
+          +                      key: { try? LibraryRecovery.unlock(code: code, in: Database.storageDirectory()) })
+          +    }
+          +
+          +    func tryOriginalKeychainForRecovery() {
+          +        startRecovery(message: "Waiting for macOS Keychain. If a prompt appears, it is from macOS, not CedarNotes.",
+          +                      failure: "The original Keychain key could not open this library. The library, recovery copy and Keychain item were not replaced.",
+          +                      key: DatabaseKey.readOriginalForRecovery)
+          +    }
+          +
+          +    private func startRecovery(message: String, failure: String, key: @escaping @Sendable () -> [UInt8]?) {
           +        guard startupLibraryPhase == .recoveryLocked, !recoveryUnlockInProgress else { return }
           +        recoveryUnlockInProgress = true
           +        recoveryUnlockProblem = nil
+          +        recoveryProgressMessage = message
           +        libraryOpenLane.async { [weak self] in
-          +            let key = try? LibraryRecovery.unlock(code: code, in: Database.storageDirectory())
-          +            let ready = key.map { Database.shared.openRecoveredLibrary(using: $0) } == true
+          +            let ready = key().map { Database.shared.openRecoveredLibrary(using: $0) } == true
           +            LaunchLog.log(ready ? "Library recovery: unlocked" : "Library recovery: refused")
           +            DispatchQueue.main.async {
           +                guard let self else { return }
           +                self.recoveryUnlockInProgress = false
+          +                self.recoveryProgressMessage = nil
           +                guard ready else {
-          +                    self.recoveryUnlockProblem = "CedarNotes could not verify the code and encrypted library. Nothing was replaced."
+          +                    self.recoveryUnlockProblem = failure
           +                    return
           +                }
           +                self.startupLibraryPhase = .ready
@@ -158,7 +173,7 @@ jobs:
                    }
                }
            
-          @@ -336,7 +394,7 @@ final class AppState: ObservableObject {
+          @@ -336,7 +409,7 @@ final class AppState: ObservableObject {
                // MARK: - Recording control
            
                func startPhoneRecording() {
@@ -167,7 +182,7 @@ jobs:
                    guard let key = DatabaseKey.loadOrCreate() else {
                        statusLine = "Speakerphone recording was not started: the encryption key is unavailable."
                        return
-          @@ -380,7 +438,7 @@ final class AppState: ObservableObject {
+          @@ -380,7 +453,7 @@ final class AppState: ObservableObject {
            
                /// Start recording. `manual` means the user clicked start; auto-detect will not stop it.
                func startRecording(appName: String, manual: Bool, resumeMeetingId: Int64? = nil) {
@@ -176,7 +191,7 @@ jobs:
                    if let resumeMeetingId,
                       Database.shared.meetings().first(where: { $0.id == resumeMeetingId }) .map({ RecordedAudioSource.supportsQuotePlayback($0.appName) }) ?? false {
                        statusLine = "Start a new speakerphone recording to capture another call."
-          @@ -813,7 +871,7 @@ final class AppState: ObservableObject {
+          @@ -813,7 +886,7 @@ final class AppState: ObservableObject {
                }
            
                var canBackUpLibrary: Bool {
@@ -185,7 +200,7 @@ jobs:
                }
                func takeLibraryBackupLock() -> Bool {
                    guard canBackUpLibrary else { return false }
-          @@ -823,7 +881,7 @@ final class AppState: ObservableObject {
+          @@ -823,7 +896,7 @@ final class AppState: ObservableObject {
                func releaseLibraryBackupLock() { libraryBackupInProgress = false }
            
                func importAudio(_ url: URL) {
@@ -243,7 +258,7 @@ jobs:
                    // screenshot can prove the UI renders.
                    if CommandLine.arguments.contains("--show-window") {
           diff --git a/Sources/CedarNotes/Features/Backup/BackupViews.swift b/Sources/CedarNotes/Features/Backup/BackupViews.swift
-          index e545eb2..c234623 100644
+          index e545eb2..3eda687 100644
           --- a/Sources/CedarNotes/Features/Backup/BackupViews.swift
           +++ b/Sources/CedarNotes/Features/Backup/BackupViews.swift
           @@ -33,6 +33,8 @@ struct BackupRouteView: View {
@@ -273,7 +288,7 @@ jobs:
           +    var body: some View {
           +        VStack(alignment: .leading, spacing: 10) {
           +            Text("Local library recovery").font(.headline)
-          +            Text("Optional: keep a separate encrypted copy of the existing library key on this Mac. Once enabled, enter your CedarNotes recovery code each time the app opens. This does not change your Keychain item or replace a full backup.")
+          +            Text("Optional: keep a separate encrypted copy of the existing library key on this Mac. Once enabled, CedarNotes asks for this code at launch. If you lose it, you can try the original key in macOS Keychain. This does not change your Keychain item or replace a full backup.")
           +            if configured {
           +                Text("A local recovery copy exists. It won't be replaced here.").font(.callout)
           +            } else if code.isEmpty {
@@ -457,7 +472,7 @@ jobs:
           +    }
           +}
           diff --git a/Sources/CedarNotes/SelfTest.swift b/Sources/CedarNotes/SelfTest.swift
-          index 99698af..f916864 100644
+          index 99698af..3ccc0ae 100644
           --- a/Sources/CedarNotes/SelfTest.swift
           +++ b/Sources/CedarNotes/SelfTest.swift
           @@ -4,6 +4,7 @@ import AVFoundation
@@ -468,13 +483,16 @@ jobs:
            
            /// Headless runtime verification modes, used by CI:
            ///   CedarNotes --selftest <fixturesDir> <workDir>   import -> SQLite -> export + permission probes
-          @@ -404,6 +405,79 @@ enum SelfTest {
+          @@ -404,6 +405,82 @@ enum SelfTest {
                        sqlite3_exec(h, "SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK
                    }
            
           +        // Pure policy checks: errors never create or replace a real item.
           +        do {
           +            typealias Policy = LibraryKeyResolution
+          +            check("recovery: original Keychain fallback accepts only a valid existing key",
+          +                  Policy.existing(.valid(keyA)) == keyA && Policy.existing(.valid([0])) == nil &&
+          +                  Policy.existing(.missing) == nil && Policy.existing(.unavailable) == nil)
           +            var creates = 0
           +            let onGenerate = { creates += 1; return keyB }
           +            let onInsert: ([UInt8]) -> Policy.Insert = { _ in creates += 10; return .added }
@@ -548,7 +566,7 @@ jobs:
                    // 1. Write through the keyed codec.
                    let encPath = dir + "/enc.sqlite"
                    if let h = openRaw(encPath, key: keyA) {
-          @@ -1309,10 +1383,17 @@ extension SelfTest {
+          @@ -1309,10 +1386,17 @@ extension SelfTest {
                        print("FAIL: migration check requires an isolated fixture library")
                        exit(1)
                    }
@@ -695,10 +713,10 @@ jobs:
                static func openKeyed(path: String, key: [UInt8], into handle: inout OpaquePointer?) -> Bool {
                    var h: OpaquePointer?
           diff --git a/Sources/CedarNotes/Store/DatabaseKey.swift b/Sources/CedarNotes/Store/DatabaseKey.swift
-          index c0749e6..54a2005 100644
+          index c0749e6..343ec1a 100644
           --- a/Sources/CedarNotes/Store/DatabaseKey.swift
           +++ b/Sources/CedarNotes/Store/DatabaseKey.swift
-          @@ -9,25 +9,69 @@ enum DatabaseKey {
+          @@ -9,25 +9,75 @@ enum DatabaseKey {
                private static let service = "com.cedarbench.cedarnotes.dbkey"
                private static let account = "database"
            
@@ -755,6 +773,12 @@ jobs:
           +        return .failed
           +    }
           +
+          +    /// Explicit app recovery can ask macOS for the original item, without the
+          +    /// new-library creation policy, secret input, or changes to the item.
+          +    static func readOriginalForRecovery() -> [UInt8]? {
+          +        LibraryKeyResolution.existing(lookup())
+          +    }
+          +
           +    /// Return no key if lookup was denied, corrupt, or inconclusive. A new key
           +    /// is allowed only for a verified fresh or legacy plaintext database.
                static func loadOrCreate() -> [UInt8]? {
@@ -788,15 +812,21 @@ jobs:
                static func addRestoreKeyIfAbsent(_ key: [UInt8]) -> Bool {
           diff --git a/Sources/CedarNotes/Store/LibraryKeyResolution.swift b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
           new file mode 100644
-          index 0000000..34b13f8
+          index 0000000..3acf52b
           --- /dev/null
           +++ b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
-          @@ -0,0 +1,25 @@
+          @@ -0,0 +1,31 @@
           +/// Pure decision policy. The provider must report missing separately from all
           +/// other errors and must provide an atomic add, not an update or upsert.
           +enum LibraryKeyResolution {
           +    enum Lookup { case valid([UInt8]), missing, unavailable }
           +    enum Insert { case added, duplicate, failed }
+          +
+          +    /// A recovery action can only read an existing valid key, never generate one.
+          +    static func existing(_ result: Lookup) -> [UInt8]? {
+          +        guard case .valid(let key) = result, key.count == 32 else { return nil }
+          +        return key
+          +    }
           +
           +    static func resolve(lookup: () -> Lookup, mayCreate: () -> Bool,
           +                        generate: () -> [UInt8]?, insert: ([UInt8]) -> Insert) -> [UInt8]? {
@@ -856,10 +886,10 @@ jobs:
           +    }
           +}
           diff --git a/Sources/CedarNotes/UI/ContentView.swift b/Sources/CedarNotes/UI/ContentView.swift
-          index dc56fde..09fa304 100644
+          index dc56fde..c143ec7 100644
           --- a/Sources/CedarNotes/UI/ContentView.swift
           +++ b/Sources/CedarNotes/UI/ContentView.swift
-          @@ -2,6 +2,51 @@ import SwiftUI
+          @@ -2,6 +2,64 @@ import SwiftUI
            import UniformTypeIdentifiers
            import AppKit
            
@@ -885,11 +915,24 @@ jobs:
           +                    SecureField("CedarNotes recovery code", text: $recoveryCode)
           +                        .textFieldStyle(.roundedBorder)
           +                        .frame(maxWidth: 310)
+          +                        .disabled(state.recoveryUnlockInProgress)
           +                        .accessibilityIdentifier("libraryRecoveryCode")
           +                    Button("Unlock library", action: unlockRecovery)
           +                        .disabled(state.recoveryUnlockInProgress || !LibraryRecovery.isValidCode(recoveryCode))
           +                        .accessibilityIdentifier("libraryRecoveryUnlock")
-          +                    if state.recoveryUnlockInProgress { ProgressView().controlSize(.small) }
+          +                    Button("Try macOS Keychain instead") {
+          +                        recoveryCode = ""
+          +                        state.tryOriginalKeychainForRecovery()
+          +                    }
+          +                    .disabled(state.recoveryUnlockInProgress)
+          +                    .accessibilityIdentifier("libraryRecoveryTryKeychain")
+          +                    .help("For a lost recovery code. This asks macOS to read your original library key. Nothing is reset.")
+          +                    if let progress = state.recoveryProgressMessage {
+          +                        ProgressView().controlSize(.small)
+          +                        Text(progress).font(.callout).foregroundStyle(.secondary)
+          +                            .multilineTextAlignment(.center)
+          +                            .accessibilityIdentifier("libraryRecoveryProgress")
+          +                    }
           +                    if let message = state.recoveryUnlockProblem {
           +                        Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center)
           +                            .accessibilityIdentifier("libraryRecoveryError")
@@ -1154,7 +1197,7 @@ jobs:
            
                private var buttonSymbol: String {
           CEDAR_RECOVERY_PATCH
-          printf '%s  %s\n' ca6f2eab8d5ba51e7f5d28e27fcb720a3024de1acb65832dda43693e0d9bfb4f "$work/recovery-production-scope.patch" | shasum -a 256 -c -
+          printf '%s  %s\n' 9783aec373f749ade62b2dbf976f2de1dcc5386ca41e4e6dfdab3d7987b1b235 "$work/recovery-production-scope.patch" | shasum -a 256 -c -
           git apply --check "$work/recovery-production-scope.patch"
           git apply "$work/recovery-production-scope.patch"
           if ! CI=true bash build.sh >"$work/build.log" 2>&1; then
@@ -1191,13 +1234,13 @@ jobs:
             codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           }
           verify "$app" 1.1.4
-          zip="$work/cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY.zip"
+          zip="$work/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
           ditto -c -k --keepParent "$app" "$zip"
           mkdir "$work/round-trip"
           ditto -x -k "$zip" "$work/round-trip"
           verify "$work/round-trip/CedarNotes.app" 1.1.4
           diff -qr "$app" "$work/round-trip/CedarNotes.app"
-          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY.zip)
+          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip)
           printf '%s\n' 'PASS: Intel cross-build produced a strictly verified arm64-only bundle; ZIP round-trip passed.'
           printf '%s\n' 'QA-only: no native arm64 GUI launch, real recording grant, Calendar support or v1.1.3 upgrade claim.'
           test ! -e config
@@ -1216,15 +1259,15 @@ jobs:
           PY3
           out="$RUNNER_TEMP/cedarnotes-qa-output"
           mkdir -m 700 "$out"
-          cp "$zip" "$out/cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY.zip"
+          cp "$zip" "$out/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
           hash=$(shasum -a 256 "$zip" | awk '{print $1}')
           printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
       - name: Retain the approved QA-only ZIP
         id: retain
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY
-          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.4-apple-silicon-RECOVERY-QA-ONLY.zip
+          name: cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
