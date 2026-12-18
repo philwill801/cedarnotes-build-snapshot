@@ -1,4 +1,4 @@
-name: CedarNotes synthetic one-time Keychain Allow verification
+name: CedarNotes synthetic Keychain access metadata comparison
 on:
   workflow_dispatch:
 permissions:
@@ -123,6 +123,151 @@ jobs:
             grep -Fx "$k=true" "$work/context.summary"
           done
           echo 'PASS: normal ARM login, available unlocked default Keychain and synthetic directory override verified. No item read or login changes made.'
+      - name: Verify the exact synthetic item is absent before the legacy app creates it
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          cat > "$work/acl-metadata-probe.c" <<'EOF_ACL_METADATA'
+          #include <CoreFoundation/CoreFoundation.h>
+          #include <Security/Security.h>
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          typedef OSStatus (*CopyRequirement)(SecTrustedApplicationRef, SecRequirementRef *);
+          static const char *yes(int val) {return val ? "true" : "false";}
+          static char service[]="com.cedarbench.cedarnotes.dbkey", account[]="database";
+          static void emit(const char *name,int val){printf("ACL_PROBE %s=%s\n", name,yes(val));}
+          static SecStaticCodeRef load(const char *path) {
+              CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL,(const UInt8*)path,strlen(path),true);
+              SecStaticCodeRef code = NULL;
+              if(url) { SecStaticCodeCreateWithPath(url,kSecCSDefaultFlags,&code); CFRelease(url); }
+              return code;
+          }
+          static CFStringRef cdhashTag(SecStaticCodeRef app) {
+              CFDictionaryRef info = NULL;
+              if (SecCodeCopySigningInformation(app,kSecCSSigningInformation,&info) || !info) return NULL;
+              CFDataRef data=CFDictionaryGetValue(info,kSecCodeInfoUnique);
+              char buf[7+128+1]="cdhash:";
+              if(!data || CFGetTypeID(data)!=CFDataGetTypeID() || CFDataGetLength(data)<=0 || CFDataGetLength(data)>64) {CFRelease(info);return NULL;}
+              for(CFIndex i=0;i<CFDataGetLength(data);i++) snprintf(buf+7+i*2,3,"%02x",CFDataGetBytePtr(data)[i]);
+              CFRelease(info);
+              return CFStringCreateWithCString(NULL,buf,kCFStringEncodingUTF8);
+          }
+          static int fromhex(char c) {
+              if(c>='0' && c<='9') return c-'0';
+              if(c>='a' && c<='f') return c-'a'+10;
+              if(c>='A' && c<='F') return c-'A'+10;
+              return -1;
+          }
+          static CFArrayRef parsePartitions(CFStringRef text) {
+              char b[16385]; UInt8 bytes[8192];
+              if(!text || !CFStringGetCString(text,b,sizeof b,kCFStringEncodingASCII)) return NULL;
+              size_t n=strlen(b);
+              if(!n || n%2 || n/2>sizeof bytes) return NULL;
+              for(size_t i=0;i<n;i+=2){int a=fromhex(b[i]),c=fromhex(b[i+1]); if(a<0 || c<0)return NULL; bytes[i/2]=(UInt8)(a*16+c);}
+              CFDataRef data=CFDataCreate(NULL,bytes,n/2);
+              if(!data) return NULL;
+              CFPropertyListRef value=CFPropertyListCreateWithData(NULL,data,kCFPropertyListImmutable,NULL,NULL);
+              CFRelease(data);
+              if(!value)return NULL;
+              CFArrayRef a=CFGetTypeID(value)==CFDictionaryGetTypeID()?CFDictionaryGetValue(value,CFSTR("Partitions")):NULL;
+              if(a && CFGetTypeID(a)==CFArrayGetTypeID()) CFRetain(a); else a=NULL;
+              CFRelease(value);
+              return a;
+          }
+          static int has(CFArrayRef a,CFStringRef s) {
+              return a && s && CFArrayContainsValue(a,CFRangeMake(0,CFArrayGetCount(a)),s);
+          }
+          static int count(const char *what, CFIndex n){printf("ACL_PROBE %s=%ld\n",what,(long)n);return n>0;}
+          int main(int argc,char **argv){
+              if(argc!=2 && argc!=3)return 2;
+              if (SecKeychainSetUserInteractionAllowed(false)!=errSecSuccess) return 3;
+              SecKeychainRef keychain=NULL;
+              if (SecKeychainCopyDefault(&keychain)!=errSecSuccess || !keychain) return 4;
+              SecKeychainAttribute attrs[]={{kSecServiceItemAttr,sizeof(service)-1,service},{kSecAccountItemAttr,sizeof(account)-1,account}};
+              SecKeychainAttributeList filter={2,attrs};
+              SecKeychainSearchRef search=NULL;
+              OSStatus rc=SecKeychainSearchCreateFromAttributes(keychain,kSecGenericPasswordItemClass,&filter,&search);
+              if(rc || !search) return 5;
+              SecKeychainItemRef item=NULL;
+              rc=SecKeychainSearchCopyNext(search,&item);
+              if(argc==2){
+                  if(strcmp(argv[1],"expect-absent"))return 2;
+                  emit("exact_legacy_item_absent_before_v113_seed",rc==errSecItemNotFound);
+                  return rc==errSecItemNotFound?0:6;
+              }
+              printf("ACL_PROBE exact_metadata_reference_status=%d\n",(int)rc);
+              if(rc || !item) return 7;
+              SecKeychainItemRef other=NULL; rc=SecKeychainSearchCopyNext(search,&other);
+              emit("exact_legacy_item_unique_in_default_keychain",rc==errSecItemNotFound);
+              if(rc!=errSecItemNotFound)return 8;
+              SecAccessRef access=NULL;
+              rc=SecKeychainItemCopyAccess(item,&access);
+              printf("ACL_PROBE copy_access_metadata_status=%d\n",(int)rc);
+              if(rc || !access)return 9;
+              CFArrayRef entries=NULL;
+              rc=SecAccessCopyACLList(access,&entries);
+              if(rc || !entries)return 10;
+              SecStaticCodeRef old=load(argv[1]),candidate=load(argv[2]);
+              if(!old || !candidate)return 11;
+              CFStringRef oldHash=cdhashTag(old),candidateHash=cdhashTag(candidate);
+              if(!oldHash || !candidateHash)return 12;
+              emit("old_and_candidate_code_directory_hash_differ",!CFEqual(oldHash,candidateHash));
+              CopyRequirement copyReq=(CopyRequirement)dlsym(RTLD_DEFAULT,"SecTrustedApplicationCopyRequirement");
+              emit("diagnostic_requirement_metadata_symbol_available",copyReq!=NULL);
+              CFIndex decrypt=0, trust=0, part=0, partCount=0, cdhashReq=0, idReq=0, oldValid=0, newValid=0, promptReauth=0;
+              int oldInPart=0,newInPart=0,partDecoded=0;
+              for (CFIndex i=0;i<CFArrayGetCount(entries);i++) {
+                  SecACLRef acl=(SecACLRef)CFArrayGetValueAtIndex(entries,i);
+                  CFArrayRef auth=SecACLCopyAuthorizations(acl), apps=NULL;
+                  CFStringRef desc=NULL; SecKeychainPromptSelector selector=0;
+                  if (!auth || SecACLCopyContents(acl,&apps,&desc,&selector))continue;
+                  if (has(auth,CFSTR("ACLAuthorizationPartitionID"))) {
+                      part++;
+                      CFArrayRef partitions=parsePartitions(desc);
+                      if(partitions){partDecoded=1;partCount+=CFArrayGetCount(partitions);oldInPart|=has(partitions,oldHash);newInPart|=has(partitions,candidateHash);CFRelease(partitions);}
+                  }
+                  if (has(auth,kSecACLAuthorizationDecrypt) || has(auth,kSecACLAuthorizationKeychainItemRead)) {
+                      decrypt++;
+                      if (selector & kSecKeychainPromptRequirePassphase)promptReauth++;
+                      for (CFIndex j=0;apps && j<CFArrayGetCount(apps);j++) {
+                          trust++;
+                          SecTrustedApplicationRef a=(SecTrustedApplicationRef)CFArrayGetValueAtIndex(apps,j);
+                          SecRequirementRef req=NULL;
+                          if(!copyReq || copyReq(a,&req) || !req) continue;
+                          CFStringRef string=NULL;
+                          if(!SecRequirementCopyString(req,kSecCSDefaultFlags,&string) && string) {
+                              if(CFStringHasPrefix(string,CFSTR("cdhash ")))cdhashReq++;
+                              if(CFEqual(string,CFSTR("identifier \"com.cedarnotes.app\"")))idReq++;
+                              CFRelease(string);
+                          }
+                          if(SecStaticCodeCheckValidity(old,kSecCSDefaultFlags,req)==errSecSuccess)oldValid++;
+                          if(SecStaticCodeCheckValidity(candidate,kSecCSDefaultFlags,req)==errSecSuccess)newValid++;
+                          CFRelease(req);
+                      }
+                  }
+                  if (apps)CFRelease(apps);
+                  if (desc)CFRelease(desc);
+                  CFRelease(auth);
+              }
+              count("decrypt_or_read_acl_count",decrypt);count("trusted_application_count_for_read_or_decrypt",trust);
+              count("trusted_application_cdhash_led_requirement_count",cdhashReq);count("trusted_application_identifier_only_requirement_count",idReq);
+              count("trusted_application_requirement_matches_exact_v113_count",oldValid);count("trusted_application_requirement_matches_exact_candidate_count",newValid);
+              count("read_acl_requires_password_selector_count",promptReauth);
+              count("partition_acl_count",part);emit("partition_metadata_parsed",partDecoded);count("partition_entry_count",partCount);
+              emit("partition_contains_exact_v113_cdhash",oldInPart);emit("partition_contains_exact_candidate_cdhash",newInPart);
+              emit("no_credential_value_requested_or_access_policy_changed",1);
+              return 0;
+          }
+          EOF_ACL_METADATA
+          xcrun clang -Wno-deprecated-declarations -Wall -Wextra -framework Security -framework CoreFoundation "$work/acl-metadata-probe.c" -o "$work/acl-metadata-probe"
+          python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=25).returncode)' "$work/acl-metadata-probe" expect-absent
       - name: Seed disposable library through exact old app
         shell: bash
         run: |
@@ -160,419 +305,16 @@ jobs:
           defaults write com.cedarnotes.app askBeforeRecording -bool false
           defaults write com.cedarnotes.app autoDetect -bool false
           echo "PASS: exact v1.1.3 native self-test seeded the synthetic fixture and preferences."
-      - name: Place and verify exact candidate at same path
+      - name: Compare only the exact synthetic Keychain item access metadata with both signed bundles
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
-          }
-          mv "$installed" "$work/rollback-v1.1.3.app"
-          ditto "$work/extracted/CedarNotes.app" "$installed"
-          verify "$installed" 1.1.4
-          cmp "$work/extracted/CedarNotes.app/$binary" "$installed/$binary"
-          echo "PASS: exact signed candidate placed at the original fixture path; executable bytes match."
-      - name: Test exact candidate through normal LaunchServices using synthetic fixture
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          fixture="$work/seed/db"
-          test "$(id -u)" = "$(stat -f %u /dev/console)"
-          launchctl print "gui/$(id -u)" >"$work/gui-domain.log" 2>&1
-          printf '%s\n' 'PASS: ARM job runs as current console user with an existing GUI domain.'
-          if /usr/bin/pgrep -x CedarNotes >"$work/prior-process.log"; then
-            echo 'FAIL: non-isolated CedarNotes process already running.'
-            exit 1
-          fi
-          test -f "$fixture/cedarnotes.sqlite" && test ! -L "$fixture/cedarnotes.sqlite"
-          test ! -e "$HOME/Library/Application Support/CedarNotes"
-          test "$(defaults read com.cedarnotes.app autoDetect)" = 0
-          test "$(defaults read com.cedarnotes.app askBeforeRecording)" = 0
-          before=$(shasum -a 256 "$fixture/cedarnotes.sqlite" | awk '{print $1}')
-          launchlog="$HOME/Library/Logs/CedarNotes/launch.log"
-          log_inode=0
-          log_size=0
-          if [ -e "$launchlog" ]; then
-            test -f "$launchlog" && test ! -L "$launchlog"
-            log_inode=$(stat -f %i "$launchlog")
-            log_size=$(stat -f %z "$launchlog")
-          fi
-          cat > "$work/security-window-probe.swift" <<'SWIFT_SECURITY_PROBE'
-          import AppKit
-          import ApplicationServices
-          import CoreGraphics
-          import Foundation
-          import Darwin
-          import Vision
-
-          struct SecurityWindow {
-              let id: CGWindowID
-              let process: pid_t
-          }
-
-          // No privilege elevation, AX prompting, authentication, or window action.
-          // Only authenticated macOS system processes are eligible for inspection.
-          func systemSecurityWindows() -> [SecurityWindow] {
-              guard let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
-              let systemHosts: Set<String> = ["securityagent", "securityagenthelper", "coreauthui", "coreautha", "authorizationhost", "usernotificationcenter", "securityd", "localauthenticationremoteservice"]
-              return all.compactMap { row in
-                  guard let owner = row[kCGWindowOwnerName as String] as? String,
-                        let number = row[kCGWindowNumber as String] as? NSNumber,
-                        let pid = row[kCGWindowOwnerPID as String] as? NSNumber else { return nil }
-                  let process = pid_t(pid.int32Value)
-                  let app = NSRunningApplication(processIdentifier: process)
-                  var buffer = [CChar](repeating: 0, count: 4096)
-                  let pathLength = buffer.withUnsafeMutableBufferPointer { proc_pidpath(process, $0.baseAddress, UInt32($0.count)) }
-                  let executable = pathLength > 0 ? URL(fileURLWithPath: String(cString: buffer)) : nil
-                  guard let url = app?.bundleURL ?? app?.executableURL ?? executable else { return nil }
-                  let path = url.resolvingSymlinksInPath().path
-                  guard path.hasPrefix("/System/Library/") || path.hasPrefix("/System/Cryptexes/OS/System/Library/") else { return nil }
-                  let names = [owner, url.deletingPathExtension().lastPathComponent, app?.bundleIdentifier?.split(separator: ".").last.map(String.init) ?? ""]
-                  guard names.contains(where: { systemHosts.contains($0.lowercased()) }) else { return nil }
-                  return SecurityWindow(id: number.uint32Value, process: pid_t(pid.int32Value))
-              }
-          }
-
-          func attribute(_ node: AXUIElement, _ attr: String) -> CFTypeRef? {
-              var output: CFTypeRef?
-              return AXUIElementCopyAttributeValue(node, attr as CFString, &output) == .success ? output : nil
-          }
-
-          func readableAXText(_ pid: pid_t) -> [String] {
-              let app = AXUIElementCreateApplication(pid)
-              AXUIElementSetMessagingTimeout(app, 0.15)
-              guard let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] else { return [] }
-              var todo = windows
-              var seen = 0
-              var result: [String] = []
-              while let node = todo.popLast(), seen < 32 {
-                  seen += 1
-                  let role = attribute(node, kAXRoleAttribute) as? String ?? ""
-                  if [kAXWindowRole, kAXButtonRole, kAXStaticTextRole].contains(role) {
-                      if let label = attribute(node, kAXTitleAttribute) as? String { result.append(label) }
-                      if let label = attribute(node, kAXDescriptionAttribute) as? String { result.append(label) }
-                      // Never read field values. This is exclusively an AXStaticText label.
-                      if role == kAXStaticTextRole, let label = attribute(node, kAXValueAttribute) as? String { result.append(label) }
-                  }
-                  if let children = attribute(node, kAXChildrenAttribute) as? [AXUIElement] {
-                      todo.append(contentsOf: children.prefix(16))
-                  }
-              }
-              return result
-          }
-
-          func privateOCR(_ id: CGWindowID, in work: URL) -> [String] {
-              let png = work.appendingPathComponent("security-dialog-private-\(id).png")
-              defer { try? FileManager.default.removeItem(at: png) }
-              let p = Process()
-              p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-              p.arguments = ["-x", "-o", "-l", String(id), png.path]
-              p.standardOutput = FileHandle.nullDevice
-              p.standardError = FileHandle.nullDevice
-              do { try p.run() } catch { return [] }
-              let stop = Date().addingTimeInterval(2)
-              while p.isRunning && Date() < stop { Thread.sleep(forTimeInterval: 0.05) }
-              guard !p.isRunning else { p.terminate(); return [] }
-              guard p.terminationStatus == 0, FileManager.default.fileExists(atPath: png.path) else { return [] }
-              let request = VNRecognizeTextRequest()
-              request.recognitionLevel = .fast
-              request.usesLanguageCorrection = false
-              do {
-                  try VNImageRequestHandler(url: png, options: [:]).perform([request])
-                  return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-              } catch { return [] }
-          }
-
-          func asPrompt(_ text: [String]) -> (matches: Bool, oneTime: Bool) {
-              let lines = text.map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-              let all = lines.joined(separator: " ")
-              let match = all.contains("cedarnotes") && all.contains("keychain") &&
-                  (all.contains("wants to") || all.contains("confidential") || all.contains("access")) &&
-                  (all.contains("deny") || all.contains("allow") || all.contains("don’t allow"))
-              return (match, match && (all.contains("allow once") || lines.contains("allow")))
-          }
-
-          func nodes(from root: AXUIElement, limit: Int) -> [AXUIElement] {
-              var queue = [root]
-              var result: [AXUIElement] = []
-              while !queue.isEmpty && result.count < limit {
-                  let n = queue.removeFirst()
-                  result.append(n)
-                  if let children = attribute(n, kAXChildrenAttribute) as? [AXUIElement] {
-                      queue.append(contentsOf: children.prefix(40))
-                  }
-              }
-              return result
-          }
-
-          func labels(_ ns: [AXUIElement]) -> [String] {
-              ns.flatMap { n -> [String] in
-                  let role = attribute(n, kAXRoleAttribute) as? String ?? ""
-                  var text = [attribute(n, kAXTitleAttribute), attribute(n, kAXDescriptionAttribute)].compactMap { $0 as? String }
-                  if role == kAXStaticTextRole, let v = attribute(n, kAXValueAttribute) as? String { text.append(v) }
-                  return text
-              }
-          }
-
-          guard CommandLine.arguments.count == 3 else { exit(2) }
-          let mode = CommandLine.arguments[1]
-          let target = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
-          let baseline = target.appendingPathComponent("security-window-baseline.private")
-          if mode == "baseline" {
-              try systemSecurityWindows().map { String($0.id) }.joined(separator: "\n").write(to: baseline, atomically: true, encoding: .utf8)
-              exit(0)
-          }
-          if mode == "read-fixture" {
-              guard AXIsProcessTrusted(), let pid = pid_t(target.lastPathComponent), pid > 1 else { exit(2) }
-              let app = AXUIElementCreateApplication(pid)
-              AXUIElementSetMessagingTimeout(app, 0.12)
-              let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-              let text = windows.flatMap { labels(nodes(from: $0, limit: 240)) }.joined(separator: " ").lowercased()
-              print("FIXTURE_VIEW seeded_team_sync=\(text.contains("team sync"))")
-              print("FIXTURE_VIEW seeded_investor_note=\(text.contains("investor call with alpine ventures"))")
-              print("FIXTURE_VIEW review_permissions_badge=\(text.contains("review permissions"))")
-              exit(0)
-          }
-          guard mode == "observe" || mode == "allow-once" else { exit(2) }
-          let earlier = Set((try String(contentsOf: baseline, encoding: .utf8)).split(separator: "\n").compactMap { UInt32($0) })
-          let found = Array(systemSecurityWindows().filter { !earlier.contains($0.id) }.prefix(3))
-          let canAX = AXIsProcessTrusted()
-          let canScreen = CGPreflightScreenCaptureAccess()
-          if mode == "allow-once" {
-              // The only allowed effect: one press on one enabled exact one-time button
-              // on a uniquely verified Apple-owned CedarNotes Keychain fixture dialog.
-              guard canAX, Set(found.map(\.process)).count == 1, let pid = found.first?.process else { exit(3) }
-              let app = AXUIElementCreateApplication(pid)
-              AXUIElementSetMessagingTimeout(app, 0.12)
-              let windows = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
-              let matches = windows.map { nodes(from: $0, limit: 55) }.filter { asPrompt(labels($0)).matches }
-              guard matches.count == 1 else { exit(3) }
-              let observedLabels = labels(matches[0]).map { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) }
-              print("SECURITY_PROBE persistent_allow_option_seen=\(observedLabels.contains("always allow"))")
-              let secureField = matches[0].contains { (attribute($0, kAXSubroleAttribute) as? String) == "AXSecureTextField" }
-              print("SECURITY_PROBE secure_field_present=\(secureField)")
-              let buttons = matches[0].filter { n in
-                  guard attribute(n, kAXRoleAttribute) as? String == kAXButtonRole,
-                        let title = attribute(n, kAXTitleAttribute) as? String,
-                        (attribute(n, kAXEnabledAttribute) as? NSNumber)?.boolValue == true else { return false }
-                  return ["allow", "allow once"].contains(title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines))
-              }
-              guard buttons.count == 1 else { exit(4) }
-              print("SECURITY_PROBE exact_one_time_allow_attempted=true")
-              let rc = AXUIElementPerformAction(buttons[0], kAXPressAction as CFString)
-              print("SECURITY_PROBE exact_one_time_allow_press_returned=\(rc == .success)")
-              exit(rc == .success ? 0 : 5)
-          }
-          var confirmed = false, allowOnce = false
-          for window in found {
-              let ax = asPrompt(canAX ? readableAXText(window.process) : [])
-              let ocr = asPrompt(!ax.matches && canScreen ? privateOCR(window.id, in: target) : [])
-              confirmed = confirmed || ax.matches || ocr.matches
-              allowOnce = allowOnce || ax.oneTime || ocr.oneTime
-          }
-          print("SECURITY_PROBE visible_new_apple_security_window=\(!found.isEmpty)")
-          print("SECURITY_PROBE existing_ax_access=\(canAX)")
-          print("SECURITY_PROBE existing_capture_access=\(canScreen)")
-          print("SECURITY_PROBE cedarnotes_keychain_consent_text_confirmed=\(confirmed)")
-          print("SECURITY_PROBE one_time_allow_choice_confirmed=\(allowOnce)")
-          SWIFT_SECURITY_PROBE
-          if ! xcrun swiftc "$work/security-window-probe.swift" -o "$work/security-window-probe" >"$work/security-probe-compile.log" 2>&1; then
-            echo 'FAIL: security-window helper did not compile. No raw compiler log copied.'
-            grep -E 'error: [A-Za-z][A-Za-z0-9_ ,()!?-]{1,135}$' "$work/security-probe-compile.log" | sed -E 's/^.* error: /Compiler: /' | head -6 || true
-            exit 1
-          fi
-          "$work/security-window-probe" baseline "$work"
-          : >"$work/candidate-stdout.log"; : >"$work/candidate-stderr.log"
-          /usr/bin/open -g -n -a "$installed" --env "CEDARNOTES_DB_DIR=$fixture" --stdout "$work/candidate-stdout.log" --stderr "$work/candidate-stderr.log" >"$work/launcher.log" 2>&1
-          python3 - "$installed/$binary" "$fixture/cedarnotes.sqlite" "$work" "$before" "$launchlog" "$log_inode" "$log_size" <<'PY_CHECK'
-          import hashlib, pathlib, re, subprocess, sys, time, os, signal
-          binary, library, w, pre, app_log, inode, offset=sys.argv[1:]
-          binary=str(pathlib.Path(binary).resolve()); w=pathlib.Path(w)
-          app_log=pathlib.Path(app_log); inode=int(inode); offset=int(offset)
-          def proc():
-              ps=subprocess.run(['/usr/bin/pgrep','-x','CedarNotes'],capture_output=True,text=True)
-              try: p=[int(x) for x in ps.stdout.split()]
-              except ValueError: return None
-              if len(p)!=1:return None
-              cmd=subprocess.run(['/bin/ps','-p',str(p[0]),'-o','comm='],capture_output=True,text=True).stdout.strip()
-              if cmd and str(pathlib.Path(cmd).resolve())==binary:return p[0]
-              files=subprocess.run(['/usr/sbin/lsof','-a','-p',str(p[0]),'-d','txt','-Fn'],capture_output=True,text=True,timeout=3)
-              return p[0] if binary in {str(pathlib.Path(x[1:]).resolve()) for x in files.stdout.splitlines() if x.startswith('n/')} else None
-
-          # Console redirection may omit NSLog in a LaunchServices child. The
-          # application also writes its own private file; only read its new bytes.
-          def msg():
-              private=''
-              try:
-                  if not app_log.is_symlink() and app_log.is_file():
-                      with app_log.open('rb') as f:
-                          st=os.fstat(f.fileno())
-                          if st.st_size>=offset and (not inode or st.st_ino==inode):
-                              f.seek(offset)
-                              private=f.read(128*1024).decode('utf-8',errors='replace')
-              except OSError:
-                  pass
-              console='\n'.join((w/n).read_text(errors='replace') for n in ('candidate-stdout.log','candidate-stderr.log'))
-              return private+'\n'+console
-
-          def stack_summary(pid):
-              sample=w/'candidate-private.sample'
-              try:
-                  subprocess.run(['/usr/bin/sample',str(pid),'2','10','-file',str(sample)],
-                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=6,check=False)
-              except (OSError,subprocess.TimeoutExpired):
-                  pass
-              if sample.is_file():
-                  frames=sample.read_text(errors='replace')
-                  for name, tokens in [('keychain-security',('SecItemCopyMatching','SecItemAdd','SecItemUpdate')),
-                                       ('sqlite-cipher',('sqlite3_step','sqlite3_exec','sqlcipher')),
-                                       ('appkit',('NSApplication','NSEvent','NSAlert'))]:
-                      print('Duration sample matched '+name+':',str(any(x in frames for x in tokens)).lower())
-              else:
-                  print('Duration sample available: false')
-
-          known={'0':'success','-128':'cancelled','-25291':'keychain-unavailable','-25293':'auth-failed','-25300':'item-not-found','-25308':'interaction-not-allowed'}
-
-          def helper(*args, timeout=5):
-              try:
-                  return subprocess.run([str(w/'security-window-probe'),*map(str,args)],capture_output=True,text=True,timeout=timeout)
-              except (OSError,subprocess.TimeoutExpired):return None
-
-          def stop_exact():
-              p=proc()
-              if not p:return
-              os.kill(p,signal.SIGTERM)
-              for _ in range(15):
-                  if proc()!=p:return
-                  time.sleep(0.2)
-              if proc()==p:os.kill(p,signal.SIGKILL)
-
-          def gate(stage, press):
-              t0=time.monotonic(); observed_pid=None; click_attempted=False; last_probe=0
-              while time.monotonic()-t0<30:
-                  observed_pid=proc() or observed_pid
-                  logs=msg(); stripped='library key: lookup entered' in logs
-                  status=re.findall(r'library key: lookup returned status (-?\d+)',logs)
-                  opened='Database init: open ok' in logs
-                  added='library key: add entered' in logs
-                  if added or (status and status[0]!='0') or (status and opened):
-                      return observed_pid,(status or ['unspecified'])[0],opened,added,click_attempted,False
-                  if observed_pid and stripped and time.monotonic()-t0>=2 and time.monotonic()-last_probe>=3 and (not press or not click_attempted):
-                      last_probe=time.monotonic(); detect=helper('observe',w)
-                      prompt=bool(detect and detect.returncode==0 and 'SECURITY_PROBE cedarnotes_keychain_consent_text_confirmed=true' in detect.stdout and 'SECURITY_PROBE one_time_allow_choice_confirmed=true' in detect.stdout)
-                      if prompt:
-                          print(f'{stage}: matching Apple CedarNotes Keychain one-time prompt observed',flush=True)
-                          if not press:return observed_pid,'no-result',False,False,False,True
-                          click_attempted=True
-                          # There is deliberately no second AX action, timeout retry,
-                          # other button, keyboard event or credential fallback.
-                          press_result=helper('allow-once',w,timeout=7)
-                          if press_result:
-                              for line in press_result.stdout.splitlines():
-                                  if re.fullmatch(r'SECURITY_PROBE (exact_one_time_allow_attempted|exact_one_time_allow_press_returned|persistent_allow_option_seen|secure_field_present)=(true|false)',line):print(line,flush=True)
-                              print('One-time action completed:',str(press_result.returncode==0).lower(),flush=True)
-                          else: print('One-time action completed: false',flush=True)
-                          if not press_result or press_result.returncode!=0:return observed_pid,'no-result',False,False,True,True
-                  time.sleep(0.4)
-              return observed_pid,'no-result',False,False,click_attempted,False
-
-          def verified_open(p, stage):
-              if not p:return False
-              o=subprocess.run(['/usr/sbin/lsof','-p',str(p),'-Fn'],capture_output=True,text=True,timeout=4)
-              paths={str(pathlib.Path(x[1:]).resolve()) for x in o.stdout.splitlines() if x.startswith('n/')}
-              good=str(pathlib.Path(library).resolve()) in paths
-              print(f'{stage}: exact encrypted fixture main DB descriptor verified: {good}',flush=True)
-              return good
-
-          def new_launch():
-              global inode,offset
-              if app_log.is_symlink():raise SystemExit('FAIL: unexpected log link')
-              if app_log.is_file(): st=app_log.stat();inode=st.st_ino;offset=st.st_size
-              else: inode=offset=0
-              for n in ('candidate-stdout.log','candidate-stderr.log'):(w/n).write_text('')
-              baseline=helper('baseline',w)
-              if not baseline or baseline.returncode:raise SystemExit('FAIL: could not stage second-launch security window baseline')
-              app=pathlib.Path(binary).parents[2]
-              r=subprocess.run(['/usr/bin/open','-g','-n','-a',str(app),'--env','CEDARNOTES_DB_DIR='+str(pathlib.Path(library).parent),
-                                '--stdout',str(w/'candidate-stdout.log'),'--stderr',str(w/'candidate-stderr.log')],capture_output=True,timeout=8)
-              if r.returncode:raise SystemExit('FAIL: second LaunchServices start failed')
-
-          try:
-              p, status, opened, added, attempted, observed=gate('First launch',True)
-              print('First launch existing-key result:',known.get(status,'unobserved'),flush=True)
-              print('First launch key-add attempted:',str(added).lower(),flush=True)
-              first_ok=bool(p and status=='0' and opened and not added and attempted and verified_open(p,'First launch'))
-              if not first_ok:
-                  print('Original synthetic main database unchanged on first failure:',
-                        str(hashlib.sha256(pathlib.Path(library).read_bytes()).hexdigest()==pre).lower(),flush=True)
-                  raise SystemExit(1)
-              rendered=None
-              for _ in range(3):
-                  rendered=helper('read-fixture',p,timeout=8)
-                  if rendered and rendered.returncode==0 and 'FIXTURE_VIEW seeded_team_sync=true' in rendered.stdout and 'FIXTURE_VIEW seeded_investor_note=true' in rendered.stdout: break
-                  time.sleep(0.5)
-              if rendered:
-                  for line in rendered.stdout.splitlines():
-                      if re.fullmatch(r'FIXTURE_VIEW (seeded_team_sync|seeded_investor_note|review_permissions_badge)=(true|false)',line):print(line,flush=True)
-              notes=bool(rendered and rendered.returncode==0 and 'FIXTURE_VIEW seeded_team_sync=true' in rendered.stdout and 'FIXTURE_VIEW seeded_investor_note=true' in rendered.stdout)
-              print('First launch known synthetic notes read through candidate UI:',str(notes).lower(),flush=True)
-              audio=(pathlib.Path(library).parent/'audio'/'migration-fixture.wav').read_bytes()==b'synthetic recording marker'
-              print('Original audio marker bytes retained (not playback):',str(audio).lower(),flush=True)
-              prefs=all(subprocess.run(['/usr/bin/defaults','read','com.cedarnotes.app',k],capture_output=True,text=True).stdout.strip()=='0' for k in ('autoDetect','askBeforeRecording'))
-              print('Stored recording preference values retained:',str(prefs).lower(),flush=True)
-              stop_exact()
-              if proc(): raise SystemExit('FAIL: first exact PID remained after bounded stop')
-              new_launch()
-              p,status,opened,added,_,observed=gate('Second launch, observed only',False)
-              print('Second launch one-time prompt recurred:',str(observed).lower(),flush=True)
-              print('Second launch existing-key result:',known.get(status,'unobserved'),flush=True)
-              print('Second launch key-add attempted:',str(added).lower(),flush=True)
-              second=bool(p and not added and (observed or (status=='0' and opened and verified_open(p,'Second launch'))))
-              # This lane intentionally cannot qualify microphone or screen/audio grants.
-              print('App-specific recording grants exercised: false',flush=True)
-              if not (notes and audio and prefs and second):raise SystemExit(1)
-              print('PASS: one-time authorization then synthetic library/audio-marker/preferences readback; second launch observed without a click.',flush=True)
-          finally:
-              stop_exact()
-          PY_CHECK
-          test ! -e "$HOME/Library/Application Support/CedarNotes"
-      - name: Back out old signed bundle even if candidate did not exit
-        if: ${{ always() }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          work="$RUNNER_TEMP/cedarnotes-exact-diag"
-          binary=Contents/MacOS/CedarNotes
-          installed="$work/installed/CedarNotes.app"
-          if [ ! -d "$work/rollback-v1.1.3.app" ]; then
-            echo 'SKIP backout: previous bundle was not moved.'
-            exit 0
-          fi
-          if [ -e "$installed" ]; then mv "$installed" "$work/moved-candidate.app"; fi
-          mv "$work/rollback-v1.1.3.app" "$installed"
-          verify() {
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
-            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
-            codesign --verify --deep --strict "$1"
-            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
-          }
-          verify "$installed" 1.1.3
-          printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$installed/$binary" | shasum -a 256 -c -
-          echo 'PASS: exact old signed bundle restored at its original fixture path; rollback launch/library not tested.'
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=25).returncode)' "$work/acl-metadata-probe" "$work/installed/CedarNotes.app" "$work/extracted/CedarNotes.app"
       - name: Delete private synthetic logs and fixture on runner
         if: ${{ always() }}
         shell: bash
