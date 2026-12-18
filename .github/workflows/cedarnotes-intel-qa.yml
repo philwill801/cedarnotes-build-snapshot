@@ -1,4 +1,4 @@
-name: CedarNotes lost-code fallback Intel build and arm64 QA retention
+name: CedarNotes Check for Updates universal QA and safe installer checks
 on:
   workflow_dispatch:
 permissions:
@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - id: package
-        name: Compile native recovery UI, run Intel checks, and verify the arm64 QA ZIP
+        name: Compile native recovery UI, run Intel checks, and verify the universal QA ZIP
         shell: bash
         env:
           DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
@@ -36,1168 +36,330 @@ jobs:
           cd "$work/cedarnotes"
           test "$(find . -type f | wc -l | tr -d ' ')" = 143
           test ! -e config
-          cat > "$work/recovery-production-scope.patch" <<'CEDAR_RECOVERY_PATCH'
-          diff --git a/Sources/CedarNotes/AppState.swift b/Sources/CedarNotes/AppState.swift
-          index 1ce600c..c908ae4 100644
-          --- a/Sources/CedarNotes/AppState.swift
-          +++ b/Sources/CedarNotes/AppState.swift
-          @@ -29,6 +29,12 @@ final class AppState: ObservableObject {
-               @Published var liveOthers: String = ""
-               @Published var meetings: [Meeting] = []
-               @Published var statusLine: String = ""
-          +    @Published private(set) var startupLibraryPhase = LibraryStartupPhase.opening
-          +    var startupLibraryReady: Bool { startupLibraryPhase == .ready }
-          +    @Published private(set) var recoveryUnlockInProgress = false
-          +    @Published private(set) var recoveryUnlockProblem: String?
-          +    @Published private(set) var recoveryProgressMessage: String?
-          +    private let libraryOpenLane = DispatchQueue(label: "com.cedarnotes.library-open", qos: .userInitiated)
-               @Published private(set) var captureNotices: [Int64: String] = [:]
-               @Published var importStatus: String = ""
-               @Published var autoDetect: Bool {
-          @@ -80,7 +86,6 @@ final class AppState: ObservableObject {
-                   autoDetect = UserDefaults.standard.object(forKey: "autoDetect") as? Bool ?? true
-                   askBeforeRecording = UserDefaults.standard.object(forKey: "askBeforeRecording") as? Bool ?? true
-                   statusLine = "Starting…"
-          -        startDetector()
-                   // Stop and save the recording when the Mac goes to sleep.
-                   sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
-                       Task { @MainActor in
-          @@ -89,27 +94,95 @@ final class AppState: ObservableObject {
-                       }
-                   }
-                   PermissionModel.shared.refresh()
-          -        // Heavy startup work (Keychain + SQLCipher open) runs off the main
-          -        // thread so first launch can never hang the UI; the window appears
-          -        // immediately and the meeting list fills in when the database is ready.
-          +        // Recovery setup is opt-in and changes later launches to code-first.
-          +        // Do not make a competing Keychain call while awaiting the code.
-          +        switch LibraryRecovery.configuration(in: Database.storageDirectory()) {
-          +        case .present:
-          +            startupLibraryPhase = .recoveryLocked
-          +            statusLine = ""
-          +            LaunchLog.log("Library recovery: waiting for user code")
-          +            return
-          +        case .unavailable:
-          +            startupLibraryPhase = .recoveryLocked
-          +            statusLine = ""
-          +            recoveryUnlockProblem = "The local recovery copy could not be read. You can try the original key in macOS Keychain."
-          +            LaunchLog.log("Library recovery file unavailable; no automatic fallback")
-          +            return
-          +        case .absent: break
-          +        }
-                   LaunchLog.log("AppState init: warming database on a background thread")
-          -        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-          -            _ = Database.shared
-          -            LaunchLog.log("Database warmup finished")
-          +        libraryOpenLane.async { [weak self] in
-          +            let ready = Database.shared.isOpen
-          +            LaunchLog.log("Database warmup returned (open: \(ready))")
-                       DispatchQueue.main.async {
-                           guard let self else { return }
-          -                self.reloadMeetings()
-          -                if self.statusLine == "Starting…" { self.statusLine = "" }
-          -                self.recoverAndBackfill()
-          -                FeatureLifecycle.start()
-          +                self.startupLibraryPhase = self.startupLibraryPhase.didFinish(opened: ready)
-          +                self.statusLine = ""
-          +                if self.startupLibraryReady { self.didOpenLibrary() }
-                       }
-                   }
-          -        // If the Keychain stalls the warmup (locked login keychain), say so
-          -        // instead of showing "Starting…" forever.
-                   DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-          -            guard let self, self.statusLine == "Starting…" else { return }
-          -            LaunchLog.log("Database warmup still pending after 15s (keychain locked?)")
-          -            self.statusLine = "Setup is waiting on your Mac's Keychain. If this stays, restart CedarNotes after unlocking your login keychain."
-          +            guard let self, self.startupLibraryPhase == .opening else { return }
-          +            LaunchLog.log("Database warmup still pending after 15s")
-          +            self.startupLibraryPhase = self.startupLibraryPhase.deadlineElapsed()
-          +            self.statusLine = ""
-          +        }
-          +    }
-          +
-          +    func unlockRecoveryLibrary(code: String) {
-          +        startRecovery(message: "Checking the code and encrypted library…",
-          +                      failure: "CedarNotes could not verify the code and encrypted library. Nothing was replaced.",
-          +                      key: { try? LibraryRecovery.unlock(code: code, in: Database.storageDirectory()) })
-          +    }
-          +
-          +    func tryOriginalKeychainForRecovery() {
-          +        startRecovery(message: "Waiting for macOS Keychain. If a prompt appears, it is from macOS, not CedarNotes.",
-          +                      failure: "The original Keychain key could not open this library. The library, recovery copy and Keychain item were not replaced.",
-          +                      key: DatabaseKey.readOriginalForRecovery)
-          +    }
-          +
-          +    private func startRecovery(message: String, failure: String, key: @escaping @Sendable () -> [UInt8]?) {
-          +        guard startupLibraryPhase == .recoveryLocked, !recoveryUnlockInProgress else { return }
-          +        recoveryUnlockInProgress = true
-          +        recoveryUnlockProblem = nil
-          +        recoveryProgressMessage = message
-          +        libraryOpenLane.async { [weak self] in
-          +            let ready = key().map { Database.shared.openRecoveredLibrary(using: $0) } == true
-          +            LaunchLog.log(ready ? "Library recovery: unlocked" : "Library recovery: refused")
-          +            DispatchQueue.main.async {
-          +                guard let self else { return }
-          +                self.recoveryUnlockInProgress = false
-          +                self.recoveryProgressMessage = nil
-          +                guard ready else {
-          +                    self.recoveryUnlockProblem = failure
-          +                    return
-          +                }
-          +                self.startupLibraryPhase = .ready
-          +                self.didOpenLibrary()
-          +            }
-          +        }
-          +    }
-          +
-          +    private func didOpenLibrary() {
-          +        reloadMeetings()
-          +        startDetector()
-          +        recoverAndBackfill()
-          +        refreshLegacyEntitiesAfterLibraryOpen()
-          +        FeatureLifecycle.start()
-          +    }
-          +
-          +    private func refreshLegacyEntitiesAfterLibraryOpen() {
-          +        guard !CommandLine.arguments.contains(where: { $0.hasPrefix("--") }),
-          +              !UserDefaults.standard.bool(forKey: "cedarnotes.entities.v2") else { return }
-          +        Task { @MainActor [weak self] in
-          +            try? await Task.sleep(nanoseconds: 4_000_000_000)
-          +            guard let self, !Task.isCancelled else { return }
-          +            for m in Database.shared.meetings() {
-          +                EntityExtractor.refresh(meetingId: m.id, title: m.title)
-          +                await Task.yield()
-          +            }
-          +            UserDefaults.standard.set(true, forKey: "cedarnotes.entities.v2")
-          +            self.reloadMeetings()
-                   }
-               }
-           
-          @@ -336,7 +409,7 @@ final class AppState: ObservableObject {
-               // MARK: - Recording control
-           
-               func startPhoneRecording() {
-          -        guard case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
-          +        guard startupLibraryReady, case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
-                   guard let key = DatabaseKey.loadOrCreate() else {
-                       statusLine = "Speakerphone recording was not started: the encryption key is unavailable."
-                       return
-          @@ -380,7 +453,7 @@ final class AppState: ObservableObject {
-           
-               /// Start recording. `manual` means the user clicked start; auto-detect will not stop it.
-               func startRecording(appName: String, manual: Bool, resumeMeetingId: Int64? = nil) {
-          -        guard case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
-          +        guard startupLibraryReady, case .idle = recording, !finishingCapture, !libraryBackupInProgress else { return }
-                   if let resumeMeetingId,
-                      Database.shared.meetings().first(where: { $0.id == resumeMeetingId }) .map({ RecordedAudioSource.supportsQuotePlayback($0.appName) }) ?? false {
-                       statusLine = "Start a new speakerphone recording to capture another call."
-          @@ -813,7 +886,7 @@ final class AppState: ObservableObject {
-               }
-           
-               var canBackUpLibrary: Bool {
-          -        recording == .idle && !finishingCapture && !libraryBackupInProgress && workingOnMeeting.isEmpty
-          +        startupLibraryReady && recording == .idle && !finishingCapture && !libraryBackupInProgress && workingOnMeeting.isEmpty
-               }
-               func takeLibraryBackupLock() -> Bool {
-                   guard canBackUpLibrary else { return false }
-          @@ -823,7 +896,7 @@ final class AppState: ObservableObject {
-               func releaseLibraryBackupLock() { libraryBackupInProgress = false }
-           
-               func importAudio(_ url: URL) {
-          -        guard recording == .idle, !finishingCapture, !libraryBackupInProgress else {
-          +        guard startupLibraryReady, recording == .idle, !finishingCapture, !libraryBackupInProgress else {
-                       importStatus = "Finish recording before importing audio."
-                       return
-                   }
-          diff --git a/Sources/CedarNotes/CedarNotesApp.swift b/Sources/CedarNotes/CedarNotesApp.swift
-          index 2fbc8a0..76941a6 100644
-          --- a/Sources/CedarNotes/CedarNotesApp.swift
-          +++ b/Sources/CedarNotes/CedarNotesApp.swift
-          @@ -8,6 +8,7 @@ struct CedarNotesApp: App {
-           
-               @MainActor init() {
-                   LaunchLog.log("app init")
-          +        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
-                   BackupFilePanels.offerFreshRestore()
-                   // Headless CI verification: these flags run checks and exit before any
-                   // UI or app state comes up.
-          @@ -23,7 +24,6 @@ struct CedarNotesApp: App {
-                   if SelfTest.speakerTagTestInvoked { SelfTest.runSpeakerTagTest() }
-                   if SelfTest.dbkeyTestInvoked { SelfTest.runDBKeyTest() }
-                   if SelfTest.updaterTestInvoked { SelfTest.runUpdaterTest() }
-          -        if CommandLine.arguments.contains("--migration-data-check") { SelfTest.runMigrationDataCheck() }
-                   if let i = CommandLine.arguments.firstIndex(of: "--updater-install-test"), CommandLine.arguments.count > i + 2 {
-                       SelfTest.runUpdaterInstallTest(zip: CommandLine.arguments[i + 1], target: CommandLine.arguments[i + 2])
-                   }
-          @@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
-                   // The hosting view must not drive the window size: SwiftUI content that
-                   // grows (an update notice, long text) used to stretch the window off
-                   // the screen and block resizing.
-          -        let hosting = NSHostingView(rootView: ContentView().environmentObject(AppState.shared))
-          +        let hosting = NSHostingView(rootView: LibraryStartupView().environmentObject(AppState.shared))
-                   hosting.sizingOptions = []
-                   window.contentView = hosting
-                   window.contentMinSize = NSSize(width: 720, height: 480)
-          @@ -215,18 +215,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
-                   NSApp.setActivationPolicy(.regular)
-                   showHostedWindow()
-                   DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { UpdateMenu.shared.keepInstalled() }
-          -        // One time: redo People/Companies for existing calls with the stricter filter.
-          -        if !CommandLine.arguments.contains(where: { $0.hasPrefix("--") }), !UserDefaults.standard.bool(forKey: "cedarnotes.entities.v2") {
-          -            Task { @MainActor in
-          -                try? await Task.sleep(nanoseconds: 4_000_000_000)
-          -                for m in Database.shared.meetings() {
-          -                    EntityExtractor.refresh(meetingId: m.id, title: m.title)
-          -                    await Task.yield()
-          -                }
-          -                UserDefaults.standard.set(true, forKey: "cedarnotes.entities.v2")
-          -                AppState.shared.reloadMeetings()
-          -            }
-          -        }
-                   // CI verification hook: force the main window visible so a headless
-                   // screenshot can prove the UI renders.
-                   if CommandLine.arguments.contains("--show-window") {
-          diff --git a/Sources/CedarNotes/Features/Backup/BackupViews.swift b/Sources/CedarNotes/Features/Backup/BackupViews.swift
-          index e545eb2..3eda687 100644
-          --- a/Sources/CedarNotes/Features/Backup/BackupViews.swift
-          +++ b/Sources/CedarNotes/Features/Backup/BackupViews.swift
-          @@ -33,6 +33,8 @@ struct BackupRouteView: View {
-                               Button("Back") { archive = nil; confirm = ""; status = "" }.disabled(busy)
-                           }
-                           if !status.isEmpty { Text(status).textSelection(.enabled).font(.callout) }
-          +                Divider().padding(.vertical, 6)
-          +                LocalLibraryRecoveryView()
-                       }.padding(16).frame(maxWidth: 650, alignment: .leading)
-                   }
-               }
-          @@ -94,6 +96,80 @@ struct BackupRouteView: View {
-               }
-           }
-           
-          +/// Separate from portable backups: this keeps an existing library unlockable
-          +/// when a changed build no longer matches its old macOS Keychain partition.
-          +@MainActor
-          +private struct LocalLibraryRecoveryView: View {
-          +    @EnvironmentObject private var state: AppState
-          +    @State private var code = ""
-          +    @State private var confirmation = ""
-          +    @State private var message = ""
-          +    @State private var processing = false
-          +    @State private var configured = false
-          +
-          +    var body: some View {
-          +        VStack(alignment: .leading, spacing: 10) {
-          +            Text("Local library recovery").font(.headline)
-          +            Text("Optional: keep a separate encrypted copy of the existing library key on this Mac. Once enabled, CedarNotes asks for this code at launch. If you lose it, you can try the original key in macOS Keychain. This does not change your Keychain item or replace a full backup.")
-          +            if configured {
-          +                Text("A local recovery copy exists. It won't be replaced here.").font(.callout)
-          +            } else if code.isEmpty {
-          +                Button("Set up local recovery") { code = LibraryRecovery.newCode(); message = "" }
-          +                    .disabled(!state.canBackUpLibrary || processing)
-          +                    .accessibilityIdentifier("libraryRecoveryBegin")
-          +            } else {
-          +                Text("Save this code somewhere you can reach without CedarNotes. It won't be shown again here.")
-          +                    .font(.callout)
-          +                Text(code).font(.body.monospaced()).textSelection(.enabled)
-          +                    .accessibilityIdentifier("libraryRecoveryNewCode")
-          +                SecureField("Re-enter the saved CedarNotes code", text: $confirmation)
-          +                    .accessibilityIdentifier("libraryRecoveryConfirm")
-          +                    .disabled(processing)
-          +                HStack {
-          +                    Button("Enable local recovery", action: enable)
-          +                        .disabled(processing || confirmation != code || !state.canBackUpLibrary)
-          +                        .accessibilityIdentifier("libraryRecoveryEnable")
-          +                    Button("Cancel") { code = ""; confirmation = ""; message = "" }
-          +                        .disabled(processing)
-          +                }
-          +            }
-          +            if processing { ProgressView().controlSize(.small) }
-          +            if !message.isEmpty { Text(message).font(.callout).accessibilityIdentifier("libraryRecoverySetupStatus") }
-          +        }
-          +        .onAppear {
-          +            if case .present = LibraryRecovery.configuration(in: Database.storageDirectory()) { configured = true }
-          +        }
-          +        .onDisappear { if !processing { code = ""; confirmation = "" } }
-          +    }
-          +
-          +    private func enable() {
-          +        guard confirmation == code, LibraryRecovery.isValidCode(code), state.takeLibraryBackupLock() else { return }
-          +        let submitted = code
-          +        confirmation = ""
-          +        processing = true
-          +        Task {
-          +            defer { state.releaseLibraryBackupLock(); processing = false }
-          +            let fm = FileManager.default
-          +            let scratch = fm.temporaryDirectory.appendingPathComponent("cedarnotes-recovery-\(UUID().uuidString)", isDirectory: true)
-          +            do {
-          +                try fm.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-          +                defer { try? fm.removeItem(at: scratch) }
-          +                let snapshot = scratch.appendingPathComponent("snapshot.sqlite")
-          +                let key = try Database.shared.stageRecoverySnapshot(to: snapshot)
-          +                let root = Database.storageDirectory()
-          +                try await Task.detached(priority: .utility) {
-          +                    try LibraryRecovery.create(code: submitted, existingKey: key, verifiedSnapshot: snapshot, in: root)
-          +                }.value
-          +                code = ""
-          +                configured = true
-          +                message = "Local recovery enabled. Restart CedarNotes when you're ready to try your saved code."
-          +            } catch {
-          +                message = "Local recovery was not set up. Your existing recovery copy, library and Keychain item were not replaced."
-          +            }
-          +        }
-          +    }
-          +}
-          +
-           enum BackupFilePanels {
-               static let type = UTType(filenameExtension: EncryptedLibraryBackup.suffix) ?? .data
-               @MainActor static func choose() -> URL? {
-          diff --git a/Sources/CedarNotes/Features/Backup/LibraryRecovery.swift b/Sources/CedarNotes/Features/Backup/LibraryRecovery.swift
-          new file mode 100644
-          index 0000000..5d2a323
-          --- /dev/null
-          +++ b/Sources/CedarNotes/Features/Backup/LibraryRecovery.swift
-          @@ -0,0 +1,114 @@
-          +import CryptoKit
-          +import CSQLCipher
-          +import Darwin
-          +import Foundation
-          +
-          +/// An opt-in local copy of the existing key only, encrypted with a random code
-          +/// kept by the user. Never creates, updates or reads a Keychain item itself.
-          +enum LibraryRecovery {
-          +    enum Failure: Error { case invalid, conflict, busy, io }
-          +    enum Configuration { case absent, present, unavailable }
-          +    private static let header = Data("CEDARNOTES-KEY-RECOVERY-v1\n".utf8)
-          +    static let fileName = "library-key-recovery.cedarkey"
-          +    private static var expectedLength: Int { header.count + 60 }
-          +
-          +    static func configuration(in root: URL) -> Configuration {
-          +        do {
-          +            let attributes = try FileManager.default.attributesOfItem(atPath: root.appendingPathComponent(fileName).path)
-          +            return attributes[.type] as? FileAttributeType == .typeRegular ? .present : .unavailable
-          +        } catch {
-          +            return isMissing(error) ? .absent : .unavailable
-          +        }
-          +    }
-          +
-          +    static func newCode() -> String {
-          +        SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
-          +    }
-          +
-          +    static func isValidCode(_ code: String) -> Bool { keyFromCode(code) != nil }
-          +
-          +    private static func keyFromCode(_ code: String) -> SymmetricKey? {
-          +        let text = code.trimmingCharacters(in: .whitespacesAndNewlines)
-          +        guard text.utf8.count == 44, let raw = Data(base64Encoded: text), raw.count == 32,
-          +              raw.base64EncodedString() == text else { return nil }
-          +        return SymmetricKey(data: raw)
-          +    }
-          +
-          +    static func unlock(code: String, in root: URL) throws -> [UInt8] {
-          +        let key = try decode(read(root.appendingPathComponent(fileName)), code: code)
-          +        guard verifiesEncryptedLibrary(root.appendingPathComponent("cedarnotes.sqlite"), key: key) else { throw Failure.invalid }
-          +        return key
-          +    }
-          +
-          +    /// The caller supplies a consistent encrypted SQLite snapshot from the already
-          +    /// authorized live database, not an uncheckpointed copy of its files.
-          +    static func create(code: String, existingKey: [UInt8], verifiedSnapshot: URL, in root: URL) throws {
-          +        let fm = FileManager.default
-          +        guard existingKey.count == 32, let protectingKey = keyFromCode(code),
-          +              verifiesEncryptedLibrary(verifiedSnapshot, key: existingKey),
-          +              let box = try AES.GCM.seal(Data(existingKey), using: protectingKey, authenticating: header).combined else { throw Failure.invalid }
-          +        let destination = root.appendingPathComponent(fileName)
-          +        let temp = root.appendingPathComponent(".cedar-recovery-\(UUID().uuidString)", isDirectory: true)
-          +        try fm.createDirectory(at: temp, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-          +        defer { try? fm.removeItem(at: temp) }
-          +        let file = temp.appendingPathComponent("sealed")
-          +        try (header + box).write(to: file, options: .withoutOverwriting)
-          +        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
-          +        guard try decode(read(file), code: code) == existingKey else { throw Failure.invalid }
-          +        let handle = try FileHandle(forWritingTo: file)
-          +        defer { try? handle.close() }
-          +        try handle.synchronize()
-          +        let result = file.path.withCString { source in destination.path.withCString { target in Darwin.link(source, target) } }
-          +        guard result == 0 else { throw Failure.conflict }
-          +    }
-          +
-          +    private static func decode(_ bytes: Data, code: String) throws -> [UInt8] {
-          +        guard let protectingKey = keyFromCode(code), bytes.count == expectedLength, bytes.starts(with: header) else { throw Failure.invalid }
-          +        let key = try AES.GCM.open(AES.GCM.SealedBox(combined: bytes.dropFirst(header.count)), using: protectingKey, authenticating: header)
-          +        guard key.count == 32 else { throw Failure.invalid }
-          +        return Array(key)
-          +    }
-          +
-          +    private static func read(_ url: URL) throws -> Data {
-          +        let fd = url.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK) }
-          +        guard fd >= 0 else { throw Failure.io }
-          +        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-          +        defer { try? file.close() }
-          +        var info = stat()
-          +        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-          +              info.st_size == expectedLength else { throw Failure.invalid }
-          +        guard let data = try file.read(upToCount: expectedLength + 1), data.count == expectedLength else { throw Failure.invalid }
-          +        return data
-          +    }
-          +
-          +    static func verifiesEncryptedLibrary(_ file: URL, key: [UInt8]) -> Bool {
-          +        let fm = FileManager.default
-          +        guard key.count == 32, let audit = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
-          +              audit.isRegularFile == true, audit.isSymbolicLink == false,
-          +              ["-wal", "-shm", "-journal", ".encrypted"].allSatisfy({ suffix in
-          +                  do { _ = try fm.attributesOfItem(atPath: file.path + suffix); return false }
-          +                  catch { return isMissing(error) }
-          +              }) else { return false }
-          +        guard let fd = try? FileHandle(forReadingFrom: file) else { return false }
-          +        defer { try? fd.close() }
-          +        guard let prefix = try? fd.read(upToCount: 16), prefix.count == 16,
-          +              prefix != Data("SQLite format 3\0".utf8) else { return false }
-          +        var db: OpaquePointer?
-          +        let result = sqlite3_open_v2(file.absoluteString + "?mode=ro&immutable=1", &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
-          +        defer { if let db { sqlite3_close(db) } }
-          +        guard result == SQLITE_OK, let db, sqlite3_key(db, key, Int32(key.count)) == SQLITE_OK else { return false }
-          +        func verifiedQuery(_ sql: String, value: String) -> Bool {
-          +            var statement: OpaquePointer?
-          +            defer { if let statement { sqlite3_finalize(statement) } }
-          +            return sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW &&
-          +                sqlite3_column_text(statement, 0).map { String(cString: $0) } == value && sqlite3_step(statement) == SQLITE_DONE
-          +        }
-          +        return verifiedQuery("PRAGMA quick_check;", value: "ok") &&
-          +            verifiedQuery("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meetings';", value: "1")
-          +    }
-          +
-          +    private static func isMissing(_ error: Error) -> Bool {
-          +        let error = error as NSError
-          +        return error.domain == NSCocoaErrorDomain && (error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError)
-          +    }
-          +}
-          diff --git a/Sources/CedarNotes/SelfTest.swift b/Sources/CedarNotes/SelfTest.swift
-          index 99698af..3ccc0ae 100644
-          --- a/Sources/CedarNotes/SelfTest.swift
-          +++ b/Sources/CedarNotes/SelfTest.swift
-          @@ -4,6 +4,7 @@ import AVFoundation
-           import ScreenCaptureKit
-           import CSQLCipher
-           import CryptoKit
-          +import Security
-           
-           /// Headless runtime verification modes, used by CI:
-           ///   CedarNotes --selftest <fixturesDir> <workDir>   import -> SQLite -> export + permission probes
-          @@ -404,6 +405,82 @@ enum SelfTest {
-                       sqlite3_exec(h, "SELECT count(*) FROM sqlite_master;", nil, nil, nil) == SQLITE_OK
-                   }
-           
-          +        // Pure policy checks: errors never create or replace a real item.
-          +        do {
-          +            typealias Policy = LibraryKeyResolution
-          +            check("recovery: original Keychain fallback accepts only a valid existing key",
-          +                  Policy.existing(.valid(keyA)) == keyA && Policy.existing(.valid([0])) == nil &&
-          +                  Policy.existing(.missing) == nil && Policy.existing(.unavailable) == nil)
-          +            var creates = 0
-          +            let onGenerate = { creates += 1; return keyB }
-          +            let onInsert: ([UInt8]) -> Policy.Insert = { _ in creates += 10; return .added }
-          +            check("key policy: valid existing key is reused",
-          +                  Policy.resolve(lookup: { .valid(keyA) }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == keyA && creates == 0)
-          +            check("key policy: failed and malformed reads never write a key",
-          +                  [.unavailable, .valid([1])].allSatisfy { (probe: Policy.Lookup) in
-          +                      Policy.resolve(lookup: { probe }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == nil
-          +                  } && creates == 0)
-          +            check("key policy: missing key for existing encrypted storage never writes",
-          +                  Policy.resolve(lookup: { .missing }, mayCreate: { false }, generate: onGenerate, insert: onInsert) == nil && creates == 0)
-          +            check("key policy: fresh missing item is added once",
-          +                  Policy.resolve(lookup: { .missing }, mayCreate: { true }, generate: onGenerate, insert: onInsert) == keyB && creates == 11)
-          +            var attempts = 0
-          +            check("key policy: duplicate insert reuses the winner's key",
-          +                  Policy.resolve(lookup: { attempts += 1; return attempts == 1 ? .missing : .valid(keyA) },
-          +                                 mayCreate: { true }, generate: { keyB }, insert: { _ in .duplicate }) == keyA && attempts == 2)
-          +        }
-          +        do {
-          +            let fm = FileManager.default
-          +            let root = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent("key-create-policy", isDirectory: true)
-          +            do {
-          +                try fm.createDirectory(at: root, withIntermediateDirectories: false)
-          +                check("key storage: a fresh directory qualifies", Database.canCreateLibraryKey(in: root))
-          +                let file = root.appendingPathComponent("cedarnotes.sqlite")
-          +                let sidecar = root.appendingPathComponent("cedarnotes.sqlite-wal")
-          +                try Data([1, 2, 3]).write(to: file)
-          +                check("key storage: unreadable database does not qualify", !Database.canCreateLibraryKey(in: root))
-          +                try fm.removeItem(at: file)
-          +                if let h = openRaw(file.path, key: nil) {
-          +                    sqlite3_exec(h, "CREATE TABLE meetings(id INTEGER PRIMARY KEY);", nil, nil, nil)
-          +                    sqlite3_close(h)
-          +                    check("key storage: verified legacy plaintext still qualifies", Database.canCreateLibraryKey(in: root))
-          +                    try Data([1]).write(to: sidecar)
-          +                    check("key storage: a pending sidecar denies key creation", !Database.canCreateLibraryKey(in: root))
-          +                } else { check("key storage: create plaintext fixture", false) }
-          +            } catch { check("key storage: fixture created", false) }
-          +        }
-          +
-          +        do {
-          +            let fm = FileManager.default
-          +            let root = URL(fileURLWithPath: dir).appendingPathComponent("recovery", isDirectory: true)
-          +            try fm.createDirectory(at: root, withIntermediateDirectories: false)
-          +            let library = root.appendingPathComponent("cedarnotes.sqlite")
-          +            let copy = root.appendingPathComponent(LibraryRecovery.fileName)
-          +            let phase = LibraryStartupPhase.recoveryLocked
-          +            check("recovery: asynchronous default startup cannot release a code-locked library", phase.didFinish(opened: true) == phase && phase.deadlineElapsed() == phase)
-          +            guard let h = openRaw(library.path, key: keyA) else { throw LibraryRecovery.Failure.invalid }
-          +            let write = sqlite3_exec(h, "CREATE TABLE meetings(id INTEGER PRIMARY KEY); INSERT INTO meetings VALUES (1);", nil, nil, nil)
-          +            sqlite3_close(h)
-          +            guard write == SQLITE_OK else { throw LibraryRecovery.Failure.invalid }
-          +            let original = try Data(contentsOf: library)
-          +            let code = LibraryRecovery.newCode()
-          +            check("recovery: encrypted library key is verified before saving", LibraryRecovery.verifiesEncryptedLibrary(library, key: keyA) && !LibraryRecovery.verifiesEncryptedLibrary(library, key: keyB))
-          +            check("recovery: denied key cannot create a copy", (try? LibraryRecovery.create(code: code, existingKey: keyB, verifiedSnapshot: library, in: root)) == nil && !fm.fileExists(atPath: copy.path))
-          +            try LibraryRecovery.create(code: code, existingKey: keyA, verifiedSnapshot: library, in: root)
-          +            let sealed = try Data(contentsOf: copy)
-          +            check("recovery: authenticated key unlocks existing library", (try? LibraryRecovery.unlock(code: code, in: root)) == keyA)
-          +            check("recovery: wrong code is refused", (try? LibraryRecovery.unlock(code: LibraryRecovery.newCode(), in: root)) == nil)
-          +            let conflict = (try? LibraryRecovery.create(code: LibraryRecovery.newCode(), existingKey: keyA, verifiedSnapshot: library, in: root)) == nil
-          +            let after = try Data(contentsOf: copy)
-          +            check("recovery: existing copy is add-only", conflict && after == sealed)
-          +            let wal = URL(fileURLWithPath: library.path + "-wal")
-          +            try Data([1]).write(to: wal)
-          +            check("recovery: pending sidecar yields no unlock or rewrite", (try? LibraryRecovery.unlock(code: code, in: root)) == nil)
-          +            try fm.removeItem(at: wal)
-          +            let readback = try Data(contentsOf: library)
-          +            check("recovery: encrypted database bytes unchanged", readback == original)
-          +        } catch { check("recovery: isolated baked-in self-test could not finish", false) }
-          +
-                   // 1. Write through the keyed codec.
-                   let encPath = dir + "/enc.sqlite"
-                   if let h = openRaw(encPath, key: keyA) {
-          @@ -1309,10 +1386,17 @@ extension SelfTest {
-                       print("FAIL: migration check requires an isolated fixture library")
-                       exit(1)
-                   }
-          +        // This process only runs a disposable migration probe and exits. File-
-          +        // based Keychain can put up its own unlock/ACL UI in headless sessions.
-          +        // Do not install this process-wide setting on the production UI path.
-          +        guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else {
-          +            print("FAIL: could not disable Keychain UI in the isolated probe")
-          +            exit(1)
-          +        }
-                   let meetings = Database.shared.meetings()
-                   let segmentCount = meetings.reduce(0) { $0 + Database.shared.segments(meetingId: $1.id).count }
-                   let expectedAudio = Data("synthetic recording marker".utf8)
-          -        let audio = try? Data(contentsOf: Database.audioDirectory().appendingPathComponent("migration-fixture.wav"))
-          +        let audio = try? Data(contentsOf: Database.storageDirectory().appendingPathComponent("audio/migration-fixture.wav"))
-                   let prefs = UserDefaults(suiteName: "com.cedarnotes.app")
-                   let checks = [
-                       ("existing encrypted library and transcripts are readable", meetings.count == 4 && segmentCount > 0),
-          diff --git a/Sources/CedarNotes/Store/Database.swift b/Sources/CedarNotes/Store/Database.swift
-          index c7f61b8..4d6e84a 100644
-          --- a/Sources/CedarNotes/Store/Database.swift
-          +++ b/Sources/CedarNotes/Store/Database.swift
-          @@ -34,10 +34,13 @@ struct SearchHit: Identifiable, Hashable {
-           final class Database {
-               static let shared = Database()
-               private var db: OpaquePointer?
-          +    private var openedEncryptionKey: [UInt8]?
-          +    var isOpen: Bool { db != nil }
-           
-               private init() {
-                   LaunchLog.log("Database init: open")
-                   let dir = Database.storageDirectory()
-          +        guard case .absent = LibraryRecovery.configuration(in: dir) else { return }
-                   try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                   let path = dir.appendingPathComponent("cedarnotes.sqlite").path
-                   guard let key = DatabaseKey.loadOrCreate() else {
-          @@ -59,16 +62,108 @@ final class Database {
-                       guard Database.migratePlaintextToEncrypted(path: path, key: key),
-                             Database.openKeyed(path: path, key: key, into: &db),
-                             Database.readsWithKey(db) else {
-          +                if let db { sqlite3_close(db) }
-          +                db = nil
-                           NSLog("CedarNotes: existing database is not readable (wrong key or corrupt); leaving it untouched")
-                           return
-                       }
-                       NSLog("CedarNotes: migrated plaintext database to encrypted storage")
-                   }
-          +        finishOpen(using: key)
-          +    }
-          +
-          +    /// Called only by the locked startup path, on its single background lane.
-          +    /// Never creates a DB or attempts a plaintext conversion for a recovery key.
-          +    func openRecoveredLibrary(using key: [UInt8]) -> Bool {
-          +        guard db == nil else { return false }
-          +        let file = Database.storageDirectory().appendingPathComponent("cedarnotes.sqlite")
-          +        guard LibraryRecovery.verifiesEncryptedLibrary(file, key: key) else { return false }
-          +        var h: OpaquePointer?
-          +        let rc = sqlite3_open_v2(file.path, &h, SQLITE_OPEN_READWRITE, nil)
-          +        guard rc == SQLITE_OK, let h, sqlite3_key(h, key, Int32(key.count)) == SQLITE_OK,
-          +              Database.readsWithKey(h) else {
-          +            if let h { sqlite3_close(h) }
-          +            return false
-          +        }
-          +        db = h
-          +        finishOpen(using: key)
-          +        return true
-          +    }
-          +
-          +    private func finishOpen(using key: [UInt8]) {
-          +        openedEncryptionKey = key
-          +        DatabaseKey.cacheVerifiedSessionKey(key)
-                   exec("PRAGMA foreign_keys = ON;")
-                   migrate()
-                   LaunchLog.log("Database init: open ok")
-               }
-           
-          +    /// Reads the key already verified by this live database, never prompts or generates a key.
-          +    func stageRecoverySnapshot(to destination: URL) throws -> [UInt8] {
-          +        guard let key = openedEncryptionKey else { throw LibraryRecovery.Failure.invalid }
-          +        try copyForBackup(to: destination, key: key)
-          +        return key
-          +    }
-          +
-          +    /// A missing Keychain item is not permission to make an unreadable
-          +    /// encrypted library look new. Inspect backing storage without writes.
-          +    static func canCreateLibraryKey() -> Bool { canCreateLibraryKey(in: storageDirectory()) }
-          +
-          +    static func canCreateLibraryKey(in dir: URL) -> Bool {
-          +        let file = dir.appendingPathComponent("cedarnotes.sqlite")
-          +        do {
-          +            // attributesOfItem does not silently collapse filesystem errors
-          +            // into "missing" and lets us reject nonregular files/symlinks.
-          +            let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
-          +            guard attrs[.type] as? FileAttributeType == .typeRegular else { return false }
-          +            // Only a legacy, independently readable plaintext DB qualifies.
-          +            // immutable=1 prevents SQLite from creating/altering WAL/SHM.
-          +            // Block out-of-band or pending sidecars rather than ignoring them.
-          +            guard sidecarsAreAbsent(file) else { return false }
-          +            let fd = try FileHandle(forReadingFrom: file)
-          +            defer { try? fd.close() }
-          +            guard try fd.read(upToCount: 16) == Data("SQLite format 3\0".utf8) else { return false }
-          +            var h: OpaquePointer?
-          +            let uri = file.absoluteString + "?mode=ro&immutable=1"
-          +            let result = sqlite3_open_v2(uri, &h, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil)
-          +            defer { if let h { sqlite3_close(h) } }
-          +            guard result == SQLITE_OK, let h else { return false }
-          +            var stmt: OpaquePointer?
-          +            defer { if let stmt { sqlite3_finalize(stmt) } }
-          +            guard sqlite3_prepare_v2(h, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='meetings';", -1, &stmt, nil) == SQLITE_OK,
-          +                  let stmt, sqlite3_step(stmt) == SQLITE_ROW else { return false }
-          +            return sqlite3_column_int(stmt, 0) == 1
-          +        } catch {
-          +            guard isMissingStorage(error), sidecarsAreAbsent(file) else { return false }
-          +            // A library interrupted before its DB was restored may still
-          +            // contain encrypted audio or recovery files. Keep their key safe.
-          +            do {
-          +                let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
-          +                return entries.isEmpty
-          +            } catch {
-          +                return isMissingStorage(error)
-          +            }
-          +        }
-          +    }
-          +
-          +    private static func isMissingStorage(_ error: Error) -> Bool {
-          +        let e = error as NSError
-          +        return e.domain == NSCocoaErrorDomain &&
-          +            (e.code == NSFileNoSuchFileError || e.code == NSFileReadNoSuchFileError)
-          +    }
-          +
-          +    private static func sidecarsAreAbsent(_ file: URL) -> Bool {
-          +        for suffix in ["-wal", "-shm", "-journal", ".encrypted"] {
-          +            do {
-          +                _ = try FileManager.default.attributesOfItem(atPath: file.path + suffix)
-          +                return false
-          +            } catch {
-          +                if !isMissingStorage(error) { return false }
-          +            }
-          +        }
-          +        return true
-          +    }
-          +
-               /// Open with the encryption key applied. Any later statement verifies it.
-               static func openKeyed(path: String, key: [UInt8], into handle: inout OpaquePointer?) -> Bool {
-                   var h: OpaquePointer?
-          diff --git a/Sources/CedarNotes/Store/DatabaseKey.swift b/Sources/CedarNotes/Store/DatabaseKey.swift
-          index c0749e6..343ec1a 100644
-          --- a/Sources/CedarNotes/Store/DatabaseKey.swift
-          +++ b/Sources/CedarNotes/Store/DatabaseKey.swift
-          @@ -9,25 +9,75 @@ enum DatabaseKey {
-               private static let service = "com.cedarbench.cedarnotes.dbkey"
-               private static let account = "database"
-           
-          -    /// The raw 32-byte key, or nil when the Keychain refuses.
-          +    private static let sessionLock = NSLock()
-          +    private static var verifiedSessionKey: [UInt8]?
-          +
-          +    static func cacheVerifiedSessionKey(_ key: [UInt8]) {
-          +        sessionLock.lock()
-          +        defer { sessionLock.unlock() }
-          +        verifiedSessionKey = key
-          +    }
-          +
-          +    private static func sessionKey() -> [UInt8]? {
-          +        sessionLock.lock()
-          +        defer { sessionLock.unlock() }
-          +        return verifiedSessionKey
-          +    }
-          +
-          +    /// Stay in the existing macOS file-based Keychain namespace. Do not pass
-          +    /// a data-protection selector or access group on the first upgrade.
-          +    private static func itemQuery() -> [String: Any] {
-          +        [kSecClass as String: kSecClassGenericPassword,
-          +         kSecAttrService as String: service,
-          +         kSecAttrAccount as String: account]
-          +    }
-          +
-          +    private static func lookup() -> LibraryKeyResolution.Lookup {
-          +        var query = itemQuery()
-          +        query[kSecReturnData as String] = true
-          +        query[kSecMatchLimit as String] = kSecMatchLimitOne
-          +        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
-          +        var result: CFTypeRef?
-          +        LaunchLog.log("library key: lookup entered")
-          +        let status = SecItemCopyMatching(query as CFDictionary, &result)
-          +        LaunchLog.log("library key: lookup returned status \(status)")
-          +        if status == errSecItemNotFound { return .missing }
-          +        guard status == errSecSuccess, let data = result as? Data,
-          +              let value = String(data: data, encoding: .utf8),
-          +              let key = fromHex(value), key.count == 32 else { return .unavailable }
-          +        return .valid(key)
-          +    }
-          +
-          +    private static func addOnly(_ key: [UInt8]) -> LibraryKeyResolution.Insert {
-          +        var item = itemQuery()
-          +        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-          +        item[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
-          +        item[kSecValueData as String] = Data(toHex(key).utf8)
-          +        LaunchLog.log("library key: add entered")
-          +        let status = SecItemAdd(item as CFDictionary, nil)
-          +        LaunchLog.log("library key: add returned status \(status)")
-          +        if status == errSecSuccess { return .added }
-          +        if status == errSecDuplicateItem { return .duplicate }
-          +        return .failed
-          +    }
-          +
-          +    /// Explicit app recovery can ask macOS for the original item, without the
-          +    /// new-library creation policy, secret input, or changes to the item.
-          +    static func readOriginalForRecovery() -> [UInt8]? {
-          +        LibraryKeyResolution.existing(lookup())
-          +    }
-          +
-          +    /// Return no key if lookup was denied, corrupt, or inconclusive. A new key
-          +    /// is allowed only for a verified fresh or legacy plaintext database.
-               static func loadOrCreate() -> [UInt8]? {
-          -        LaunchLog.log("database key: load")
-          -        if let hex = KeychainStore.load(account: account, service: service),
-          -           let key = fromHex(hex), key.count == 32 {
-          -            LaunchLog.log("database key: loaded existing")
-          -            return key
-          -        }
-          -        var key = [UInt8](repeating: 0, count: 32)
-          -        guard SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess else {
-          -            LaunchLog.log("database key: could not generate")
-          -            return nil
-          -        }
-          -        guard KeychainStore.save(toHex(key), account: account, service: service, thisDeviceOnly: true) else {
-          -            LaunchLog.log("database key: could not store in the Keychain")
-          -            return nil
-          -        }
-          -        LaunchLog.log("database key: created and stored")
-          -        return key
-          +        if let key = sessionKey() { return key }
-          +        guard case .absent = LibraryRecovery.configuration(in: Database.storageDirectory()) else { return nil }
-          +        return LibraryKeyResolution.resolve(lookup: lookup,
-          +            mayCreate: Database.canCreateLibraryKey,
-          +            generate: {
-          +                var key = [UInt8](repeating: 0, count: 32)
-          +                return SecRandomCopyBytes(kSecRandomDefault, key.count, &key) == errSecSuccess ? key : nil
-          +            }, insert: addOnly)
-               }
-           
-               static func addRestoreKeyIfAbsent(_ key: [UInt8]) -> Bool {
-          diff --git a/Sources/CedarNotes/Store/LibraryKeyResolution.swift b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
-          new file mode 100644
-          index 0000000..3acf52b
-          --- /dev/null
-          +++ b/Sources/CedarNotes/Store/LibraryKeyResolution.swift
-          @@ -0,0 +1,31 @@
-          +/// Pure decision policy. The provider must report missing separately from all
-          +/// other errors and must provide an atomic add, not an update or upsert.
-          +enum LibraryKeyResolution {
-          +    enum Lookup { case valid([UInt8]), missing, unavailable }
-          +    enum Insert { case added, duplicate, failed }
-          +
-          +    /// A recovery action can only read an existing valid key, never generate one.
-          +    static func existing(_ result: Lookup) -> [UInt8]? {
-          +        guard case .valid(let key) = result, key.count == 32 else { return nil }
-          +        return key
-          +    }
-          +
-          +    static func resolve(lookup: () -> Lookup, mayCreate: () -> Bool,
-          +                        generate: () -> [UInt8]?, insert: ([UInt8]) -> Insert) -> [UInt8]? {
-          +        switch lookup() {
-          +        case .valid(let key): return key.count == 32 ? key : nil
-          +        case .unavailable: return nil
-          +        case .missing:
-          +            guard mayCreate(), let key = generate(), key.count == 32 else { return nil }
-          +            switch insert(key) {
-          +            case .added: return key
-          +            case .failed: return nil
-          +            case .duplicate:
-          +                // Another process won the creation race. Read its key; never
-          +                // replace it or return the unsaved random bytes.
-          +                guard case .valid(let winner) = lookup(), winner.count == 32 else { return nil }
-          +                return winner
-          +            }
-          +        }
-          +    }
-          +}
-          diff --git a/Sources/CedarNotes/Store/LibraryStartupPhase.swift b/Sources/CedarNotes/Store/LibraryStartupPhase.swift
-          new file mode 100644
-          index 0000000..656f197
-          --- /dev/null
-          +++ b/Sources/CedarNotes/Store/LibraryStartupPhase.swift
-          @@ -0,0 +1,32 @@
-          +/// Launch status is independent from live capture text. No phase except ready
-          +/// may instantiate a database-backed view or arm automatic capture.
-          +enum LibraryStartupPhase: Equatable {
-          +    case opening, waiting, unavailable, recoveryLocked, ready
-          +
-          +    func deadlineElapsed() -> Self { self == .opening ? .waiting : self }
-          +
-          +    func didFinish(opened: Bool) -> Self {
-          +        guard self == .opening || self == .waiting else { return self }
-          +        return opened ? .ready : .unavailable
-          +    }
-          +
-          +    var pill: String {
-          +        switch self {
-          +        case .opening: return "Opening library"
-          +        case .waiting: return "Still opening"
-          +        case .unavailable: return "Library unavailable"
-          +        case .recoveryLocked: return "Recovery code required"
-          +        case .ready: return "Ready"
-          +        }
-          +    }
-          +
-          +    var notice: String? {
-          +        switch self {
-          +        case .opening: return "Opening your library…"
-          +        case .waiting: return "CedarNotes is still waiting for the library. Check your Mac's Keychain if this persists."
-          +        case .unavailable: return "CedarNotes could not open your library. No recording was started. Check your Mac's Keychain, then reopen CedarNotes."
-          +        case .recoveryLocked: return "Enter the CedarNotes recovery code you saved. This is not your Mac password."
-          +        case .ready: return nil
-          +        }
-          +    }
-          +}
-          diff --git a/Sources/CedarNotes/UI/ContentView.swift b/Sources/CedarNotes/UI/ContentView.swift
-          index dc56fde..c143ec7 100644
-          --- a/Sources/CedarNotes/UI/ContentView.swift
-          +++ b/Sources/CedarNotes/UI/ContentView.swift
-          @@ -2,6 +2,64 @@ import SwiftUI
-           import UniformTypeIdentifiers
-           import AppKit
-           
-          +/// Do not instantiate database-backed views until the background warmup finishes.
-          +struct LibraryStartupView: View {
-          +    @EnvironmentObject private var state: AppState
-          +    @State private var recoveryCode = ""
-          +
-          +    var body: some View {
-          +        if state.startupLibraryReady {
-          +            ContentView()
-          +        } else {
-          +            VStack(spacing: 14) {
-          +                AppIconMark(size: 40)
-          +                if let notice = state.startupLibraryPhase.notice {
-          +                    Text(notice)
-          +                        .multilineTextAlignment(.center)
-          +                        .foregroundStyle(.secondary)
-          +                        .fixedSize(horizontal: false, vertical: true)
-          +                        .accessibilityIdentifier("libraryStartupNotice")
-          +                }
-          +                if state.startupLibraryPhase == .recoveryLocked {
-          +                    SecureField("CedarNotes recovery code", text: $recoveryCode)
-          +                        .textFieldStyle(.roundedBorder)
-          +                        .frame(maxWidth: 310)
-          +                        .disabled(state.recoveryUnlockInProgress)
-          +                        .accessibilityIdentifier("libraryRecoveryCode")
-          +                    Button("Unlock library", action: unlockRecovery)
-          +                        .disabled(state.recoveryUnlockInProgress || !LibraryRecovery.isValidCode(recoveryCode))
-          +                        .accessibilityIdentifier("libraryRecoveryUnlock")
-          +                    Button("Try macOS Keychain instead") {
-          +                        recoveryCode = ""
-          +                        state.tryOriginalKeychainForRecovery()
-          +                    }
-          +                    .disabled(state.recoveryUnlockInProgress)
-          +                    .accessibilityIdentifier("libraryRecoveryTryKeychain")
-          +                    .help("For a lost recovery code. This asks macOS to read your original library key. Nothing is reset.")
-          +                    if let progress = state.recoveryProgressMessage {
-          +                        ProgressView().controlSize(.small)
-          +                        Text(progress).font(.callout).foregroundStyle(.secondary)
-          +                            .multilineTextAlignment(.center)
-          +                            .accessibilityIdentifier("libraryRecoveryProgress")
-          +                    }
-          +                    if let message = state.recoveryUnlockProblem {
-          +                        Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center)
-          +                            .accessibilityIdentifier("libraryRecoveryError")
-          +                    }
-          +                }
-          +            }
-          +            .padding(28)
-          +            .frame(maxWidth: .infinity, maxHeight: .infinity)
-          +        }
-          +    }
-          +    private func unlockRecovery() {
-          +        let submitted = recoveryCode
-          +        recoveryCode = ""
-          +        state.unlockRecoveryLibrary(code: submitted)
-          +    }
-          +
-          +}
-          +
-           struct ContentView: View {
-               @EnvironmentObject private var state: AppState
-               private var selection: Binding<Meeting.ID?> {
-          diff --git a/Sources/CedarNotes/UI/MeetingDetailView.swift b/Sources/CedarNotes/UI/MeetingDetailView.swift
-          index dd500f2..9700144 100644
-          --- a/Sources/CedarNotes/UI/MeetingDetailView.swift
-          +++ b/Sources/CedarNotes/UI/MeetingDetailView.swift
-          @@ -176,98 +176,123 @@ struct MeetingDetailView: View {
-                           .keyboardShortcut(.escape, modifiers: [])
-                           .help("Back to the list of calls (Esc)")
-                       }
-          -            HStack(alignment: .top, spacing: 12) {
-          -                AppBubble(appName: meeting.appName, size: 40)
-          -                VStack(alignment: .leading, spacing: 3) {
-          -                    Text(meeting.title)
-          -                        .font(.title3.weight(.semibold))
-          -                        .lineLimit(2)
-          -                    HStack(spacing: 8) {
-          -                        Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
-          -                        if let duration = meeting.durationText {
-          -                            Text("· \(duration)")
-          -                        }
-          -                        if !meeting.appName.isEmpty && meeting.appName != "Manual" {
-          -                            Text("· \(meeting.appName)")
-          -                        }
-          -                    }
-          -                    .font(.caption)
-          -                    .foregroundStyle(.secondary)
-          +            ViewThatFits(in: .horizontal) {
-          +                HStack(alignment: .top, spacing: 12) {
-          +                    headerIdentity.fixedSize(horizontal: true, vertical: false)
-          +                    Spacer(minLength: 8)
-          +                    headerActions.labelStyle(.titleAndIcon)
-          +                        .fixedSize(horizontal: true, vertical: false)
-                           }
-          -                Spacer(minLength: 8)
-           
-          -                if meeting.status == "recording" {
-          -                    StatusPill(text: "Recording", color: .red, pulsing: true)
-          -                } else if processing {
-          -                    StatusPill(text: "Processing", color: CedarTheme.accent, pulsing: true)
-          -                }
-          -
-          -                if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName), let mins = meeting.durationMinutesForSplit, mins >= 10 {
-          -                    Menu {
-          -                        ForEach(SplitChoices.minutes(total: mins), id: \.self) { m in
-          -                            Button("After \(m) min") {
-          -                                if let newId = Database.shared.splitMeeting(id: meeting.id, at: Double(m) * 60) {
-          -                                    state.reloadMeetings()
-          -                                    state.summarize(meetingId: meeting.id)
-          -                                    state.summarize(meetingId: newId)
-          -                                }
-          -                            }
-          -                        }
-          -                    } label: {
-          -                        Label("Split", systemImage: "scissors")
-          -                    }
-          -                    .controlSize(.small)
-          -                    .help("Two calls recorded as one? Split them at a time.")
-          -                }
-          -                if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName) {
-          -                    Button {
-          -                        state.startRecording(appName: meeting.appName, manual: true, resumeMeetingId: meeting.id)
-          -                    } label: {
-          -                        Label("Resume", systemImage: "record.circle")
-          +                VStack(alignment: .leading, spacing: 8) {
-          +                    headerIdentity
-          +                    ViewThatFits(in: .horizontal) {
-          +                        headerActions.labelStyle(.titleAndIcon)
-          +                            .fixedSize(horizontal: true, vertical: false)
-          +                        headerActions.labelStyle(.iconOnly)
-                               }
-          -                    .buttonStyle(.bordered)
-          -                    .controlSize(.small)
-          -                    .help("Keep recording into this same note")
-                           }
-          +            }
-          +            .frame(maxWidth: .infinity, alignment: .leading)
-          +        }
-          +        .padding(.horizontal, 20)
-          +        .padding(.vertical, 14)
-          +    }
-           
-          -                Button {
-          -                    copyTranscript()
-          -                } label: {
-          -                    Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-          -                }
-          -                .buttonStyle(.bordered)
-          -                .controlSize(.small)
-          -                .help("Copy the full transcript")
-          +    private var headerIdentity: some View {
-          +        HStack(alignment: .top, spacing: 12) {
-          +            AppBubble(appName: meeting.appName, size: 40)
-          +            VStack(alignment: .leading, spacing: 3) {
-          +                Text(meeting.title)
-          +                    .font(.title3.weight(.semibold))
-          +                    .lineLimit(2)
-          +                    .fixedSize(horizontal: false, vertical: true)
-          +                Text(headerMetadata)
-          +                    .font(.caption)
-          +                    .foregroundStyle(.secondary)
-          +                    .lineLimit(2)
-          +                    .fixedSize(horizontal: false, vertical: true)
-          +            }
-          +        }
-          +    }
-           
-          -                Button(role: .destructive) {
-          -                    CallEraser.confirmAndErase(meeting, state: state)
-          -                } label: {
-          -                    Label("Delete", systemImage: "trash")
-          -                }
-          -                .buttonStyle(.bordered)
-          -                .controlSize(.small)
-          -                .help("Delete this call forever: transcript, notes, summary and audio")
-          +    private var headerMetadata: String {
-          +        var pieces = [meeting.startedAt.formatted(date: .abbreviated, time: .shortened)]
-          +        if let duration = meeting.durationText { pieces.append(duration) }
-          +        if !meeting.appName.isEmpty && meeting.appName != "Manual" { pieces.append(meeting.appName) }
-          +        return pieces.joined(separator: " · ")
-          +    }
-           
-          -                Menu {
-          -                    Button("Summarize again") { state.summarize(meetingId: meeting.id) }
-          -                    if SpeakerSplitter.isReady() {
-          -                        Button("Split speakers again") { state.splitSpeakers(meetingId: meeting.id) }
-          +    private var headerActions: some View {
-          +        HStack(spacing: 8) {
-          +        if meeting.status == "recording" {
-          +            StatusPill(text: "Recording", color: .red, pulsing: true)
-          +        } else if processing {
-          +            StatusPill(text: "Processing", color: CedarTheme.accent, pulsing: true)
-          +        }
-          +
-          +        if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName), let mins = meeting.durationMinutesForSplit, mins >= 10 {
-          +            Menu {
-          +                ForEach(SplitChoices.minutes(total: mins), id: \.self) { m in
-          +                    Button("After \(m) min") {
-          +                        if let newId = Database.shared.splitMeeting(id: meeting.id, at: Double(m) * 60) {
-          +                            state.reloadMeetings()
-          +                            state.summarize(meetingId: meeting.id)
-          +                            state.summarize(meetingId: newId)
-          +                        }
-                               }
-          -                    Divider()
-          -                    Button("Move to Trash", role: .destructive) { state.delete(meetingId: meeting.id) }
-          -                    Button("Delete forever…", role: .destructive) { CallEraser.confirmAndErase(meeting, state: state) }
-          -                } label: {
-          -                    Image(systemName: "ellipsis.circle")
-          -                        .font(.system(size: 17))
-                           }
-          -                .menuStyle(.borderlessButton)
-          -                .menuIndicator(.hidden)
-          -                .frame(width: 24)
-          +            } label: {
-          +                Label("Split", systemImage: "scissors")
-          +            }
-          +            .controlSize(.small)
-          +            .help("Two calls recorded as one? Split them at a time.")
-          +        }
-          +        if meeting.status == "done", currentRecordingId == nil, !RecordedAudioSource.supportsQuotePlayback(meeting.appName) {
-          +            Button {
-          +                state.startRecording(appName: meeting.appName, manual: true, resumeMeetingId: meeting.id)
-          +            } label: {
-          +                Label("Resume", systemImage: "record.circle")
-                       }
-          +            .buttonStyle(.bordered)
-          +            .controlSize(.small)
-          +            .help("Keep recording into this same note")
-          +        }
-           
-          +        Button {
-          +            copyTranscript()
-          +        } label: {
-          +            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
-          +        }
-          +        .buttonStyle(.bordered)
-          +        .controlSize(.small)
-          +        .help("Copy the full transcript")
-          +
-          +        Button(role: .destructive) {
-          +            CallEraser.confirmAndErase(meeting, state: state)
-          +        } label: {
-          +            Label("Delete", systemImage: "trash")
-          +        }
-          +        .buttonStyle(.bordered)
-          +        .controlSize(.small)
-          +        .help("Delete this call forever: transcript, notes, summary and audio")
-          +
-          +        Menu {
-          +            Button("Summarize again") { state.summarize(meetingId: meeting.id) }
-          +            if SpeakerSplitter.isReady() {
-          +                Button("Split speakers again") { state.splitSpeakers(meetingId: meeting.id) }
-          +            }
-          +            Divider()
-          +            Button("Move to Trash", role: .destructive) { state.delete(meetingId: meeting.id) }
-          +            Button("Delete forever…", role: .destructive) { CallEraser.confirmAndErase(meeting, state: state) }
-          +        } label: {
-          +            Image(systemName: "ellipsis.circle")
-          +                .font(.system(size: 17))
-          +        }
-          +        .menuStyle(.borderlessButton)
-          +        .menuIndicator(.hidden)
-          +        .frame(width: 24)
-                   }
-          -        .padding(.horizontal, 20)
-          -        .padding(.vertical, 14)
-               }
-           
-               /// Everything under the title row (notices, speakers, summary). It lives INSIDE
-          diff --git a/Sources/CedarNotes/UI/MenuBarView.swift b/Sources/CedarNotes/UI/MenuBarView.swift
-          index a54ca9b..a42f03e 100644
-          --- a/Sources/CedarNotes/UI/MenuBarView.swift
-          +++ b/Sources/CedarNotes/UI/MenuBarView.swift
-          @@ -24,8 +24,8 @@ struct MenuBarView: View {
-                           .buttonStyle(.plain)
-                           .padding(.bottom, 10)
-                           .help("Open the live transcript")
-          -            } else if !state.statusLine.isEmpty {
-          -                Text(state.statusLine)
-          +            } else if let message = state.startupLibraryPhase.notice ?? (state.statusLine.isEmpty ? nil : state.statusLine) {
-          +                Text(message)
-                               .font(.caption)
-                               .foregroundStyle(.secondary)
-                               .padding(.bottom, 10)
-          @@ -119,7 +119,8 @@ struct MenuBarView: View {
-                       Spacer()
-                       switch state.recording {
-                       case .idle:
-          -                StatusPill(text: "Ready", color: CedarTheme.accent)
-          +                StatusPill(text: state.startupLibraryPhase.pill,
-          +                           color: state.startupLibraryReady ? CedarTheme.accent : .orange)
-                       case .starting:
-                           StatusPill(text: "Starting", color: .orange, pulsing: true)
-                       case .recording(let meetingId, _, _):
-          @@ -156,7 +157,7 @@ struct MenuBarView: View {
-                   .buttonStyle(.borderedProminent)
-                   .tint(buttonColor)
-                   .controlSize(.large)
-          -        .disabled(state.recording == .starting)
-          +        .disabled(!state.startupLibraryReady || state.recording == .starting)
-               }
-           
-               private var buttonSymbol: String {
-          CEDAR_RECOVERY_PATCH
-          printf '%s  %s\n' 9783aec373f749ade62b2dbf976f2de1dcc5386ca41e4e6dfdab3d7987b1b235 "$work/recovery-production-scope.patch" | shasum -a 256 -c -
+          cat > "$work/qa-source.patch.gz.b64" <<'CEDAR_RELEASE_DIFF_B64'
+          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
+          v10e/Vpj7eqDlJxWqwdgacQozhxKZhLXaXG0/bPpVXyA+NarDrBmbQAy40dNh3BV5CQTWbNU3ygYXdN8pWR3q4l/eqTYo0S7W5NI
+          hxFJGQPqlYIU09rf0ZKbSgdT4vlBKnVsHIzOOTwChWaAbr0nQKXh2ae62EZDlD9WaTPa+Uu9G3zLQke1qw92594LQdqxO+l4Qj//
+          AyYb8TM3F+ntTy5gfR/AnY4eHGA+ZLusxeUXxg9KjieZf6NFI2dtgC7SGvqyGo1n6F/aGhrNC7WPvrYaQv0MeD7y1eaV2f4lexkh
+          n5GMf1GfZYLgm8iBztLQRznHG792vjZ2Wm3ZqkC6jZ3ajsqOniqrm9TFYAUTL7O2PnalqW3R7JFS+YOedT71/piJC9K/klcNMgor
+          nVvXSMGv7zaJfKKJJw5h1yWZX7PsV0i+9pL4x2AymZG73t4G4NmP/qCNOuPx1dH1+cXR2fXl0b6i//rjd5fHbYqnrsNYhrT4AxSM
+          5GQY3v5ggWyjRvitLbto5z1gJhv8m25wgGZsbTr5mW+1Sh8vAqdOo/y/zQQRJhin0FDposdgQCpvcO4AyM5vTbtjgE3+lQYiCktA
+          4TN/WQGWRn/VN4BgUy8RuM0SVm2rswG7mPfBm1QGz48/5h2kmZjqAxbtLoHL//ijITGM2lHAp0l0nSk3WTlaV2UbkgakIf/UMgoR
+          bJebAyDekdF5QIKhvIf2xeX+r6f71h+zYHh7TaaKl3a+l3aMrsTVFVV66B+dHB1cWYRUzr+1rDeX56dyntcTL0WHo/dvjy6P6J5p
+          7yc6Nj9Z+2eHFl4z7f2kvP9/0gfesJcR4QrKeW0R7ZSXBo2ckRrBeeefXmqd9emDGpSogevH5Dm/h0EzB/Ew9qjxIT+F3WCC7fJd
+          JjZCknsW92fDMf7GFxj//Kdlaob0uNK0pd3fLbocKwIom2/Bym3kzdaLFzsvdr2R6z4f+JvPn4mFvu+VXhqvvirt8I6LHKS3OWJN
+          Xlbt/65dV6mHfYo4kDHXePll1S+/rMYbMnJyCzDC/gnZ5PJI2gQwMpiIcmwEknC8sMIYtMGDdXDc468s/aa408HbKgwStP4K3Iiu
+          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
+          B5vnavPVZgEA
+          CEDAR_RELEASE_DIFF_B64
+          /usr/bin/base64 -D -i "$work/qa-source.patch.gz.b64" -o "$work/qa-source.patch.gz"
+          /usr/bin/gzip -dc "$work/qa-source.patch.gz" > "$work/recovery-production-scope.patch"
+          printf '%s  %s\n' 4db9dcfd5faf9e8bbd9b7ddd1af5e697c7fb69fd95b0491513ab564737cc892e "$work/recovery-production-scope.patch" | shasum -a 256 -c -
           git apply --check "$work/recovery-production-scope.patch"
           git apply "$work/recovery-production-scope.patch"
           if ! CI=true bash build.sh >"$work/build.log" 2>&1; then
@@ -1213,6 +375,7 @@ jobs:
           export CEDARNOTES_DB_DIR="$work/intel-fixture-db"
           mkdir -p "$CEDARNOTES_DB_DIR"
           if ! "$app/$binary" --updater-test >"$work/intel-updater-test.log" 2>&1; then
+            grep -E '^FAIL: (official |unverifiable |release ZIP|unexpected ZIP|swap|old signed|second update)' "$work/intel-updater-test.log" | head -20 || true
             echo 'FAIL: Intel updater fixture checks. Raw fixture logs were not published.'
             exit 1
           fi
@@ -1223,25 +386,30 @@ jobs:
           fi
           grep -E '^PASS: recovery:|^DBKEY-TEST: ALL CHECKS PASSED$' "$work/intel-recovery-test.log"
           echo 'PASS: both slices compiled; updater and recovery fixture checks passed on Intel only.'
-          lipo -thin arm64 "$app/$binary" -output "$app/$binary.arm64"
-          mv "$app/$binary.arm64" "$app/$binary"
-          codesign --force --deep --sign - -r='designated => identifier "com.cedarnotes.app"' "$app"
           verify() {
             test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
             test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
-            test "$(lipo -archs "$1/$binary")" = arm64
+            local architectures
+            architectures="$(lipo -archs "$1/$binary")"
+            [[ " $architectures " == *" x86_64 "* && " $architectures " == *" arm64 "* ]]
             codesign --verify --deep --strict "$1"
             codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
           }
           verify "$app" 1.1.4
-          zip="$work/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
+          zip="$work/cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY.zip"
           ditto -c -k --keepParent "$app" "$zip"
           mkdir "$work/round-trip"
           ditto -x -k "$zip" "$work/round-trip"
           verify "$work/round-trip/CedarNotes.app" 1.1.4
           diff -qr "$app" "$work/round-trip/CedarNotes.app"
-          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip)
-          printf '%s\n' 'PASS: Intel cross-build produced a strictly verified arm64-only bundle; ZIP round-trip passed.'
+          archive_sha="$(shasum -a 256 "$zip" | awk '{print $1}')"
+          if ! "$app/$binary" --qa-verified-update-archive "$zip" "$archive_sha" > "$work/verified-archive.log" 2>&1; then
+            grep -E '^UPDATE_ARCHIVE_QA [A-Za-z_]+=[A-Za-z_]+$' "$work/verified-archive.log" || true
+            exit 1
+          fi
+          grep -E '^UPDATE_ARCHIVE_QA [a-z_]+=true$' "$work/verified-archive.log"
+          (cd "$work" && shasum -a 256 cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY.zip)
+          printf '%s\n' 'PASS: Intel cross-build produced a strictly verified universal bundle; ZIP round-trip passed.'
           printf '%s\n' 'QA-only: no native arm64 GUI launch, real recording grant, Calendar support or v1.1.3 upgrade claim.'
           test ! -e config
           grep -Fx '    static let clientID = ""' Sources/CedarNotes/Calendar/GoogleOAuthConfig.swift
@@ -1259,15 +427,15 @@ jobs:
           PY3
           out="$RUNNER_TEMP/cedarnotes-qa-output"
           mkdir -m 700 "$out"
-          cp "$zip" "$out/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip"
+          cp "$zip" "$out/cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY.zip"
           hash=$(shasum -a 256 "$zip" | awk '{print $1}')
           printf 'sha256=%s\n' "$hash" >> "$GITHUB_OUTPUT"
       - name: Retain the approved QA-only ZIP
         id: retain
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY
-          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.4-apple-silicon-LOST-CODE-QA-ONLY.zip
+          name: cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY
+          path: ${{ runner.temp }}/cedarnotes-qa-output/cedarnotes-v1.1.4-universal-UPDATER-QA-ONLY.zip
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
