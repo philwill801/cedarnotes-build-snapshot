@@ -1,4 +1,4 @@
-name: CedarNotes universal exact Check for Updates and recoverability GUI QA
+name: CedarNotes universal exact updater controls visual and rollback QA
 on:
   workflow_dispatch:
 permissions:
@@ -17,8 +17,8 @@ jobs:
       - name: Retrieve the exact retained recovery QA ZIP by producer and artifact ID
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          run-id: '50213949241'
-          artifact-ids: '17189737956'
+          run-id: '50215981741'
+          artifact-ids: '17189799951'
           merge-multiple: true
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/cedar-recovery-qa-zip
@@ -26,7 +26,7 @@ jobs:
         shell: bash
         env:
           SCENARIO: ${{ matrix.scenario }}
-          PIN: '84074e5ae864ec0e59c16f6a15d79ccdff78f0e7f44a959d21433bbd350a5aac'
+          PIN: '28be808e943e648b96f0d5af1b7176a25009d9732b91e612f6b80b96b237da1c'
         run: |
           set -euo pipefail
           umask 077
@@ -57,7 +57,7 @@ jobs:
           }
           verify "$app"
           test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist")" = 1.1.4
-          printf '%s  %s\n' 7943028d03d241395c2604ddc2272a8f9cafc9d9a75cc1ad34678d9e3bc26699 "$app/$exe" | shasum -a 256 -c -
+          printf '%s  %s\n' 9cb9b50e7d27ae8f851fe1dc116e805bb866d169254799e7c4d04bc8b651ac36 "$app/$exe" | shasum -a 256 -c -
           echo 'RECOVERY_GUI exact_retained_executable_hash_verified=true'
           if [ "$SCENARIO" = prepared ]; then
             ditto "$app" "$seed"
@@ -165,10 +165,15 @@ jobs:
           }
           
           switch args[1] {
-          case "resize":
-              var size = CGSize(width: 1000, height: 730)
+          case "resize", "resize-min":
+              var size = args[1] == "resize-min" ? CGSize(width:720,height:600) : CGSize(width:1000,height:730)
               guard let axSize = AXValueCreate(.cgSize, &size),
                     AXUIElementSetAttributeValue(targets[0], kAXSizeAttribute as CFString, axSize) == .success else { exit(5) }
+          case "size":
+              guard let raw = value(targets[0],kAXSizeAttribute), CFGetTypeID(raw) == AXValueGetTypeID() else { exit(5) }
+              var size = CGSize.zero
+              guard AXValueGetValue(raw as! AXValue, .cgSize, &size) else { exit(6) }
+              print("\(Int(size.width))x\(Int(size.height))")
           case "observe":
               let safeText = tree.filter { string($0, kAXRoleAttribute) == kAXStaticTextRole }.flatMap { e in
                   [kAXTitleAttribute,kAXDescriptionAttribute,kAXValueAttribute].map { string(e,$0) }
@@ -362,7 +367,7 @@ jobs:
               a=ax('window-id')
               if not a or a.returncode or not a.stdout.strip().isdigit():return False
               out=w/'visuals'/dest
-              r=run(['/usr/sbin/screencapture','-x','-l',int(a.stdout),out])
+              r=run(['/usr/sbin/screencapture','-x','-o','-l',int(a.stdout),out])
               return r.returncode==0 and out.is_file() and out.stat().st_size>2048
           
           def replace():
@@ -423,6 +428,16 @@ jobs:
                   feed=wait(lambda:observes('current_feed_concluded_no_newer_build') or observes('feed_could_not_be_verified'),25)
                   mark('actual_GUI_check_returned_a_conclusive_safe_status',feed)
                   print('UPDATE_REHEARSAL live_official_feed_check_succeeded_and_found_no_newer_build='+str(observes('current_feed_concluded_no_newer_build')).lower(),flush=True)
+                  def measured(width):
+                      res=ax('size')
+                      return bool(res and res.returncode==0 and res.stdout.strip().startswith(str(width).encode()+b'x'))
+                  a=ax('resize-min')
+                  mark('ready_window_measured_at_minimum_720_width',a is not None and a.returncode==0 and wait(lambda:measured(720)))
+                  mark('minimum_720_pixels_saved_for_manual_review',shot('update-controls-min.png'))
+                  a=ax('resize')
+                  mark('ready_window_measured_at_wide_1000_width',a is not None and a.returncode==0 and wait(lambda:measured(1000)))
+                  mark('wide_1000_pixels_saved_for_manual_review',shot('update-controls-wide.png'))
+          
           
                   candidate_tcc=permission_snapshot('after')
                   both_tcc=prior_tcc is not None and candidate_tcc is not None
@@ -489,10 +504,10 @@ jobs:
         if: ${{ matrix.scenario == 'prepared' && steps.rehearsal.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: window-test-universal-update-locked-ready-synthetic
+          name: window-test-universal-update-controls-min-wide-synthetic
           path: |
-            ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-locked.png
-            ${{ runner.temp }}/cedar-in-app-gui/visuals/recovery-ready.png
+            ${{ runner.temp }}/cedar-in-app-gui/visuals/update-controls-min.png
+            ${{ runner.temp }}/cedar-in-app-gui/visuals/update-controls-wide.png
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
