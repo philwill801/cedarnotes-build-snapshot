@@ -1,0 +1,289 @@
+name: CedarNotes ARM normal GUI Keychain comparison
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  arm:
+    if: github.repository == 'philwill801/cedarnotes-build-snapshot' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - name: Download the exact previously retained QA ZIP
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          run-id: '50108068127'
+          artifact-ids: '17141926259'
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/cedarnotes-pinned-qa
+      - name: Verify exact inner ZIP and signed arm64 bundle
+        shell: bash
+        env:
+          PINNED_INNER_SHA: 348068940b235087cbdf5c38a3c249d26c1d756d7a1fc7f9da6ec887910e9ac0
+          PINNED_ARTIFACT_ID: '17141926259'
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$PINNED_INNER_SHA" =~ ^[0-9a-f]{64}$ && "$PINNED_ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          test "${GITHUB_ACTIONS:-}" = true
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = arm64
+          sw_vers -productVersion
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          mkdir -m 700 "$work"
+          zip="$RUNNER_TEMP/cedarnotes-pinned-qa/cedarnotes-v1.1.4-apple-silicon-KEYCHAIN-QA-ONLY.zip"
+          test -f "$zip" && test ! -L "$zip"
+          test "$(find "$RUNNER_TEMP/cedarnotes-pinned-qa" -type f | wc -l | tr -d ' ')" = 1
+          printf '%s  %s\n' "$PINNED_INNER_SHA" "$zip" | shasum -a 256 -c -
+          printf '%s\n' 'PASS: one pinned downloaded ZIP matches its expected inner SHA-256 before app execution.'
+          binary=Contents/MacOS/CedarNotes
+          mkdir "$work/extracted"
+          ditto -x -k "$zip" "$work/extracted"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$work/extracted/CedarNotes.app" 1.1.4
+          echo "PASS: exact, strictly signed arm64 candidate checks on this runner."
+      - name: Prove the actual ARM console and GUI default Keychain context without reading items
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          test "$(id -u)" = "$(stat -f %u /dev/console)"
+          launchctl print "gui/$(id -u)" >"$work/gui-domain.log" 2>&1
+          helper="$work/Context.app"
+          probe="$helper/Contents/MacOS/Context"
+          mkdir -p "$helper/Contents/MacOS"
+          cat > "$helper/Contents/Info.plist" <<'PLIST_CONTEXT'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+          <key>CFBundleIdentifier</key><string>org.cedarbench.qa.gui-arm-context</string>
+          <key>CFBundleExecutable</key><string>Context</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleVersion</key><string>1</string>
+          </dict></plist>
+          PLIST_CONTEXT
+          cat > "$work/context.swift" <<'SWIFT_CONTEXT'
+          import Foundation
+          import CoreGraphics
+          import Security
+
+          // Disposable host-context probe. It never queries an item, reads a credential,
+          // unlocks a Keychain, or writes to macOS settings/Keychain databases.
+          guard CommandLine.arguments.count == 3 else { exit(2) }
+          let output = URL(fileURLWithPath: CommandLine.arguments[1])
+          let envOK = ProcessInfo.processInfo.environment["CEDARNOTES_DB_DIR"] == CommandLine.arguments[2]
+          var lines = ["isolation_override_matches=\(envOK)","aqua_session_visible=\(CGSessionCopyCurrentDictionary() != nil)"]
+          var uiAllowed = DarwinBoolean(false)
+          let readUI = SecKeychainGetUserInteractionAllowed(&uiAllowed)
+          if readUI == errSecSuccess {
+              lines.append("default_interaction_allowed=\(uiAllowed.boolValue)")
+          } else {
+              lines.append("default_interaction_allowed=unknown")
+          }
+          // Use no UI for this read-only check so an absent/default Keychain lookup
+          // cannot summon an unlock dialog on the ephemeral host. This is not a claim
+          // about actual item access or about what normal app UI would do.
+          if SecKeychainSetUserInteractionAllowed(false) == errSecSuccess {
+              var kc: SecKeychain?
+              let reference = SecKeychainCopyDefault(&kc)
+              lines.append("default_keychain_found=\(reference == errSecSuccess && kc != nil)")
+              if reference == errSecSuccess, let kc {
+                  var status: SecKeychainStatus = 0
+                  if SecKeychainGetStatus(kc, &status) == errSecSuccess {
+                      lines.append("default_keychain_unlocked=\((status & UInt32(kSecUnlockStateStatus)) != 0)")
+                      lines.append("default_keychain_readable_flag=\((status & UInt32(kSecReadPermStatus)) != 0)")
+                  } else {
+                      lines.append("default_keychain_unlocked=unknown")
+                  }
+              }
+          } else {
+              lines.append("default_keychain_found=unknown")
+          }
+          try (lines.joined(separator: "\n") + "\n").write(to: output, atomically: true, encoding: .utf8)
+          SWIFT_CONTEXT
+          if ! xcrun swiftc "$work/context.swift" -o "$probe" >"$work/context.compile.log" 2>&1; then
+            echo 'FAIL: context helper compilation; private diagnostics not copied.'; exit 1
+          fi
+          codesign --force --sign - "$helper" >"$work/context.sign.log" 2>&1
+          codesign --verify --strict "$helper"
+          override="$work/seed/db"
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=12).returncode)' /usr/bin/open -g -n -W -a "$helper" --env "CEDARNOTES_DB_DIR=$override" --args "$work/context.summary" "$override" >"$work/context.launch.log" 2>&1; then
+            echo 'FAIL: normal LaunchServices context probe'; exit 1
+          fi
+          for k in aqua_session_visible default_interaction_allowed default_keychain_found default_keychain_unlocked default_keychain_readable_flag isolation_override_matches; do
+            grep -Fx "$k=true" "$work/context.summary"
+          done
+          echo 'PASS: normal ARM login, available unlocked default Keychain and synthetic directory override verified. No item read or login changes made.'
+      - name: Seed disposable library through exact old app
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          legacy="$work/legacy-v1.1.3.zip"
+          curl -fsSL --max-time 45 https://github.com/philwill801/cedarnotes/releases/download/v1.1.3/cedarnotes-v1.1.3.zip -o "$legacy"
+          printf '%s  %s\n' b0faee274fedf0b3220c02dcc3abef131492ac42e3e61d5f08b4ab0ced130734 "$legacy" | shasum -a 256 -c -
+          mkdir "$work/installed"
+          ditto -x -k "$legacy" "$work/installed"
+          installed="$work/installed/CedarNotes.app"
+          verify "$installed" 1.1.3
+          base="$work/public-fixture-base.tar.gz"
+          curl -fsSL --max-time 45 https://codeload.github.com/philwill801/cedarnotes/tar.gz/03064fdb15d5784a20c53be45038e3b108ab37b0 -o "$base"
+          printf '%s  %s\n' b16f14ee1ef95c4b27633d80874f80ad3e473627d0f32a098b128b7b0e3efe45 "$base" | shasum -a 256 -c -
+          fixture_dir=cedarnotes-03064fdb15d5784a20c53be45038e3b108ab37b0/tests/ImporterTests/fixtures
+          tar -xzf "$base" -C "$work" "$fixture_dir"
+          if ! python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=90).returncode)' "$installed/$binary" --selftest "$work/$fixture_dir" --selftest-work "$work/seed" >"$work/legacy-fixture.log" 2>&1; then
+            echo 'FAIL: v1.1.3 fixture seeding or self-test. Raw fixture logs were not published.'
+            exit 1
+          fi
+          export CEDARNOTES_DB_DIR="$work/seed/db"
+          mkdir -p "$CEDARNOTES_DB_DIR/audio"
+          printf '%s' 'synthetic recording marker' > "$CEDARNOTES_DB_DIR/audio/migration-fixture.wav"
+          defaults write com.cedarnotes.app askBeforeRecording -bool false
+          defaults write com.cedarnotes.app autoDetect -bool false
+          echo "PASS: exact v1.1.3 native self-test seeded the synthetic fixture and preferences."
+      - name: Place and verify exact candidate at same path
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          mv "$installed" "$work/rollback-v1.1.3.app"
+          ditto "$work/extracted/CedarNotes.app" "$installed"
+          verify "$installed" 1.1.4
+          cmp "$work/extracted/CedarNotes.app/$binary" "$installed/$binary"
+          echo "PASS: exact signed candidate placed at the original fixture path; executable bytes match."
+      - name: Test exact candidate through normal LaunchServices using synthetic fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          fixture="$work/seed/db"
+          test "$(id -u)" = "$(stat -f %u /dev/console)"
+          launchctl print "gui/$(id -u)" >"$work/gui-domain.log" 2>&1
+          printf '%s\n' 'PASS: ARM job runs as current console user with an existing GUI domain.'
+          if /usr/bin/pgrep -x CedarNotes >"$work/prior-process.log"; then
+            echo 'FAIL: non-isolated CedarNotes process already running.'
+            exit 1
+          fi
+          test -f "$fixture/cedarnotes.sqlite" && test ! -L "$fixture/cedarnotes.sqlite"
+          test ! -e "$HOME/Library/Application Support/CedarNotes"
+          test "$(defaults read com.cedarnotes.app autoDetect)" = 0
+          test "$(defaults read com.cedarnotes.app askBeforeRecording)" = 0
+          before=$(shasum -a 256 "$fixture/cedarnotes.sqlite" | awk '{print $1}')
+          : >"$work/candidate-stdout.log"; : >"$work/candidate-stderr.log"
+          /usr/bin/open -g -n -a "$installed" --env "CEDARNOTES_DB_DIR=$fixture" --stdout "$work/candidate-stdout.log" --stderr "$work/candidate-stderr.log" >"$work/launcher.log" 2>&1
+          python3 - "$installed/$binary" "$fixture/cedarnotes.sqlite" "$work" "$before" <<'PY_CHECK'
+          import hashlib, pathlib, re, subprocess, sys, time, os, signal
+          binary, library, w, pre=sys.argv[1:]; binary=str(pathlib.Path(binary).resolve()); w=pathlib.Path(w)
+          def proc():
+              ps=subprocess.run(['/usr/bin/pgrep','-x','CedarNotes'],capture_output=True,text=True)
+              try: p=[int(x) for x in ps.stdout.split()]
+              except ValueError: return None
+              if len(p)!=1:return None
+              cmd=subprocess.run(['/bin/ps','-p',str(p[0]),'-o','comm='],capture_output=True,text=True).stdout.strip()
+              if cmd and str(pathlib.Path(cmd).resolve())==binary:return p[0]
+              files=subprocess.run(['/usr/sbin/lsof','-a','-p',str(p[0]),'-d','txt','-Fn'],capture_output=True,text=True,timeout=3)
+              return p[0] if binary in {str(pathlib.Path(x[1:]).resolve()) for x in files.stdout.splitlines() if x.startswith('n/')} else None
+
+          def msg():
+              return '\n'.join((w/n).read_text(errors='replace') for n in ('candidate-stdout.log','candidate-stderr.log'))
+
+          started=time.monotonic(); result=None; pid=None
+          try:
+              while time.monotonic()-started<25:
+                  pid=proc() or pid
+                  s=msg()
+                  matches=re.findall(r'CedarNotes: library key: lookup returned status (-?\d+)',s)
+                  if pid and ((matches and matches[0]!='0') or ('Database init: open ok' in s)):
+                      result=(matches[0] if matches else 'not-observed','Database init: open ok' in s,'library key: add entered' in s)
+                      break
+                  time.sleep(0.4)
+              if not pid:
+                  print('FAIL: LaunchServices did not yield the exact app PID'); raise SystemExit(1)
+              print('PASS: LaunchServices started exact candidate at the fixture path.')
+              if not result:
+                  print('FAIL: no completed existing-key or DB-open result in the bounded normal-launch window'); raise SystemExit(1)
+              status,db,write=result
+              known={'0':'success','-128':'cancelled','-25291':'keychain-unavailable','-25293':'auth-failed','-25300':'item-not-found','-25308':'interaction-not-allowed'}
+              print('OSStatus class:',known.get(status,'other-or-unobserved'))
+              print('Observed key-add attempt:',str(write).lower()); print('Database open completed:',str(db).lower())
+              if status!='0' or not db or write:
+                  equal=hashlib.sha256(pathlib.Path(library).read_bytes()).hexdigest()==pre
+                  print('Original synthetic main DB file hash unchanged on failure:',str(equal).lower())
+                  raise SystemExit(1)
+              o=subprocess.run(['/usr/sbin/lsof','-p',str(pid),'-Fn'],capture_output=True,text=True,timeout=4)
+              if str(pathlib.Path(library).resolve()) not in {str(pathlib.Path(x[1:]).resolve()) for x in o.stdout.splitlines() if x.startswith('n/')}:
+                  print('FAIL: app opened a DB but the expected isolated main-file descriptor was not verified'); raise SystemExit(1)
+              print('PASS: existing key authorized and expected encrypted synthetic DB opened through normal LaunchServices. No preferences, playback, TCC or rollback-launch pass claimed.')
+          finally:
+              p=proc()
+              if p:
+                  os.kill(p,signal.SIGTERM)
+                  for _ in range(15):
+                      if proc()!=p:break
+                      time.sleep(0.2)
+                  if proc()==p:os.kill(p,signal.SIGKILL)
+          PY_CHECK
+          test ! -e "$HOME/Library/Application Support/CedarNotes"
+      - name: Back out old signed bundle even if candidate did not exit
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$RUNNER_TEMP/cedarnotes-exact-diag"
+          binary=Contents/MacOS/CedarNotes
+          installed="$work/installed/CedarNotes.app"
+          if [ ! -d "$work/rollback-v1.1.3.app" ]; then
+            echo 'SKIP backout: previous bundle was not moved.'
+            exit 0
+          fi
+          if [ -e "$installed" ]; then mv "$installed" "$work/moved-candidate.app"; fi
+          mv "$work/rollback-v1.1.3.app" "$installed"
+          verify() {
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$1/Contents/Info.plist")" = com.cedarnotes.app
+            test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$1/Contents/Info.plist")" = "$2"
+            test "$(lipo -archs "$1/$binary")" = arm64
+            codesign --verify --deep --strict "$1"
+            codesign -d -r- "$1" 2>&1 | grep -Fx 'designated => identifier "com.cedarnotes.app"'
+          }
+          verify "$installed" 1.1.3
+          printf '%s  %s\n' 9ff77aaec07654780e0c72b671e4ab22113f5564dd70bd45c3f99d0e38b53f53 "$installed/$binary" | shasum -a 256 -c -
+          echo 'PASS: exact old signed bundle restored at its original fixture path; rollback launch/library not tested.'
+      - name: Delete private synthetic logs and fixture on runner
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "$RUNNER_TEMP/cedarnotes-exact-diag"
