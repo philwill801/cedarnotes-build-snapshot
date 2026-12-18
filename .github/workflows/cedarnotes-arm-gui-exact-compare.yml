@@ -201,11 +201,21 @@ jobs:
           test "$(defaults read com.cedarnotes.app autoDetect)" = 0
           test "$(defaults read com.cedarnotes.app askBeforeRecording)" = 0
           before=$(shasum -a 256 "$fixture/cedarnotes.sqlite" | awk '{print $1}')
+          launchlog="$HOME/Library/Logs/CedarNotes/launch.log"
+          log_inode=0
+          log_size=0
+          if [ -e "$launchlog" ]; then
+            test -f "$launchlog" && test ! -L "$launchlog"
+            log_inode=$(stat -f %i "$launchlog")
+            log_size=$(stat -f %z "$launchlog")
+          fi
           : >"$work/candidate-stdout.log"; : >"$work/candidate-stderr.log"
           /usr/bin/open -g -n -a "$installed" --env "CEDARNOTES_DB_DIR=$fixture" --stdout "$work/candidate-stdout.log" --stderr "$work/candidate-stderr.log" >"$work/launcher.log" 2>&1
-          python3 - "$installed/$binary" "$fixture/cedarnotes.sqlite" "$work" "$before" <<'PY_CHECK'
+          python3 - "$installed/$binary" "$fixture/cedarnotes.sqlite" "$work" "$before" "$launchlog" "$log_inode" "$log_size" <<'PY_CHECK'
           import hashlib, pathlib, re, subprocess, sys, time, os, signal
-          binary, library, w, pre=sys.argv[1:]; binary=str(pathlib.Path(binary).resolve()); w=pathlib.Path(w)
+          binary, library, w, pre, app_log, inode, offset=sys.argv[1:]
+          binary=str(pathlib.Path(binary).resolve()); w=pathlib.Path(w)
+          app_log=pathlib.Path(app_log); inode=int(inode); offset=int(offset)
           def proc():
               ps=subprocess.run(['/usr/bin/pgrep','-x','CedarNotes'],capture_output=True,text=True)
               try: p=[int(x) for x in ps.stdout.split()]
@@ -216,15 +226,44 @@ jobs:
               files=subprocess.run(['/usr/sbin/lsof','-a','-p',str(p[0]),'-d','txt','-Fn'],capture_output=True,text=True,timeout=3)
               return p[0] if binary in {str(pathlib.Path(x[1:]).resolve()) for x in files.stdout.splitlines() if x.startswith('n/')} else None
 
+          # Console redirection may omit NSLog in a LaunchServices child. The
+          # application also writes its own private file; only read its new bytes.
           def msg():
-              return '\n'.join((w/n).read_text(errors='replace') for n in ('candidate-stdout.log','candidate-stderr.log'))
+              private=''
+              try:
+                  if not app_log.is_symlink() and app_log.is_file():
+                      with app_log.open('rb') as f:
+                          st=os.fstat(f.fileno())
+                          if st.st_size>=offset and (not inode or st.st_ino==inode):
+                              f.seek(offset)
+                              private=f.read(128*1024).decode('utf-8',errors='replace')
+              except OSError:
+                  pass
+              console='\n'.join((w/n).read_text(errors='replace') for n in ('candidate-stdout.log','candidate-stderr.log'))
+              return private+'\n'+console
+
+          def stack_summary(pid):
+              sample=w/'candidate-private.sample'
+              try:
+                  subprocess.run(['/usr/bin/sample',str(pid),'2','10','-file',str(sample)],
+                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=6,check=False)
+              except (OSError,subprocess.TimeoutExpired):
+                  pass
+              if sample.is_file():
+                  frames=sample.read_text(errors='replace')
+                  for name, tokens in [('keychain-security',('SecItemCopyMatching','SecItemAdd','SecItemUpdate')),
+                                       ('sqlite-cipher',('sqlite3_step','sqlite3_exec','sqlcipher')),
+                                       ('appkit',('NSApplication','NSEvent','NSAlert'))]:
+                      print('Duration sample matched '+name+':',str(any(x in frames for x in tokens)).lower())
+              else:
+                  print('Duration sample available: false')
 
           started=time.monotonic(); result=None; pid=None
           try:
               while time.monotonic()-started<25:
                   pid=proc() or pid
                   s=msg()
-                  matches=re.findall(r'CedarNotes: library key: lookup returned status (-?\d+)',s)
+                  matches=re.findall(r'library key: lookup returned status (-?\d+)',s)
                   if pid and ((matches and matches[0]!='0') or ('Database init: open ok' in s)):
                       result=(matches[0] if matches else 'not-observed','Database init: open ok' in s,'library key: add entered' in s)
                       break
@@ -233,6 +272,11 @@ jobs:
                   print('FAIL: LaunchServices did not yield the exact app PID'); raise SystemExit(1)
               print('PASS: LaunchServices started exact candidate at the fixture path.')
               if not result:
+                  last=msg()
+                  for name, token in [('app init','app init'),('database start','Database init: open'),('existing key lookup start','library key: lookup entered'),('attempted key add','library key: add entered')]:
+                      print('Observed '+name+':',str(token in last).lower())
+                  p=proc()
+                  if p: stack_summary(p)
                   print('FAIL: no completed existing-key or DB-open result in the bounded normal-launch window'); raise SystemExit(1)
               status,db,write=result
               known={'0':'success','-128':'cancelled','-25291':'keychain-unavailable','-25293':'auth-failed','-25300':'item-not-found','-25308':'interaction-not-allowed'}
